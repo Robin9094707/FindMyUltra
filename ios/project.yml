@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.7.3"
-    CURRENT_PROJECT_VERSION: "16"
+    MARKETING_VERSION: "1.8.0"
+    CURRENT_PROJECT_VERSION: "17"
     DEVELOPMENT_TEAM: ""
 packages:
   # Google Find Hub direkt auf dem iPhone (Spot-Engine, aus RJ TrackerApp übernommen).
