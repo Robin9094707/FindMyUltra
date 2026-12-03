@@ -17,6 +17,11 @@ struct SettingsView: View {
         Form {
             serverSection
             Section {
+                NavigationLink { ChatGPTConnectorView() } label: {
+                    Label("ChatGPT verbinden", systemImage: "link")
+                }
+            }
+            Section {
                 ForEach(TrackerNetwork.allCases) { n in
                     NavigationLink {
                         switch n {

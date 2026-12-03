@@ -4,8 +4,8 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 
 | Teil | Was | Version |
 |---|---|---|
-| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. Seit 1.7 zusätzlich Samsung SmartThings Find und Google Find Hub (Server-Fallback). | 1.7.3 |
-| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. Google Find Hub läuft direkt auf dem iPhone. | 1.7.3 |
+| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. Seit 1.7 zusätzlich Samsung SmartThings Find und Google Find Hub (Server-Fallback). | 1.8.0 |
+| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. Google Find Hub läuft direkt auf dem iPhone. | 1.8.0 |
 
 > Das Projekt extrahiert keine Schlüssel. Du importierst deine vorhandenen JSON- oder plist-Schlüsseldateien.
 > Es nutzt inoffizielle Apple-Schnittstellen, die sich jederzeit ändern können. Verwende es nur für deine eigenen Geräte.
@@ -19,6 +19,7 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 - [iOS-App installieren](#ios-app-installieren)
 - [Funktionen](#funktionen)
 - [Google & Samsung (1.7)](#google--samsung-17)
+- [ChatGPT verbinden (MCP)](#chatgpt-verbinden-mcp)
 - [Firewall / Netzwerk](#firewall--netzwerk)
 - [API](#api)
 - [Aufbau des Repos](#aufbau-des-repos)
@@ -63,6 +64,7 @@ HOST = "0.0.0.0"     # "0.0.0.0" = ganzes Netzwerk, "127.0.0.1" = nur lokal
 | `--self-signed` | HTTPS mit selbstsigniertem Zertifikat (die App pinnt den Fingerabdruck) |
 | `--tls-cert/--tls-key` | eigenes Zertifikat |
 | `--trust-proxy` | hinter Caddy, nginx oder Cloudflare (`X-Forwarded-*`) |
+| `--mcp-public-url`, `--mcp-port` | Öffentliche HTTPS-Adresse für ChatGPT und lokaler MCP-Port (Standard 5072, auch per `FMU_MCP_PUBLIC_URL` / `FMU_MCP_PORT`) |
 | `--demo` | Demo-Daten ohne Apple (Objekte und Apple-Geräte) |
 | `--reset-password` | neues Admin-Passwort erzeugen |
 
@@ -200,6 +202,24 @@ Neben Apple gibt es jetzt zwei weitere **Ortungsnetze**. Alle Tracker landen als
 Zugangsdaten liegen nur auf deinem Server (`data/samsung/`, `data/google/`, Rechte 600). Ein entfernter Google-/Samsung-Tracker wird bei der nächsten Synchronisierung nicht wieder angelegt; „Alle Tracker wieder anzeigen“ holt ihn zurück.
 
 ---
+
+## ChatGPT verbinden (MCP)
+
+FindMy Ultra 1.8 bietet einen persönlichen ChatGPT-Konnektor zum Lesen der auf deinem Server gespeicherten Tracker-Daten. Er zeigt den jeweils letzten empfangenen Standort mit Zeit und Genauigkeit, Standortverläufe mit einer interaktiven Zeitleiste, Aufenthalte, Alarme, Apple-Aufzeichnungen und den Synchronisierungsstatus. Der nächste Abruf aus den Ortungsnetzen folgt dem Zeitplan des Servers.
+
+1. Richte eine öffentliche HTTPS-Subdomain mit gültigem Zertifikat ein, z. B. `tracker.example.com`. Starte den vorhandenen Server mit deiner bisherigen Konfiguration und zusätzlich `--mcp-public-url https://tracker.example.com/mcp`. Der neue Listener läuft standardmäßig auf `127.0.0.1:5072`.
+2. Leite diese Subdomain ausschließlich an den MCP-Port weiter und erhalte den öffentlichen `Host`-Header. Der bestehende Anschluss für App und Admin-Oberfläche bleibt über seine bisherige Adresse erreichbar. Beispiel für Caddy auf demselben Rechner:
+
+   ```caddyfile
+   tracker.example.com {
+       reverse_proxy 127.0.0.1:5072
+   }
+   ```
+
+3. Öffne in FindMy Ultra **Ich → ChatGPT verbinden** und kopiere die MCP-Adresse. In [ChatGPT im Web](https://chatgpt.com/plugins) unter **Plugins → + → Benutzerdefinierten MCP-Server hinzufügen** eintragen. Wähle **OAuth oder keine Authentifizierung** (gemischter Modus) und aktiviere, soweit angezeigt, **Client-ID-Metadatendokument (CIMD)**. Die öffentliche Tool-Beschreibung erlaubt ChatGPT, die Werkzeuge zu finden. Zum Abruf der Daten fordert ChatGPT die Anmeldung an.
+4. Wähle **FindMy Ultra** im Chat aus und frage zum Beispiel „Zeig mir den Verlauf meines Schlüssel-AirTags von heute“. Die Anmeldeseite deiner Domain fragt den Benutzernamen und das Passwort deines **FindMy-Ultra-Serverkontos** ab, bei aktiviertem 2FA zusätzlich einen Code. Die zurückgesendete Freigabe erlaubt ChatGPT das Lesen der Tracker-Daten.
+
+Unter **Ich → ChatGPT verbinden → ChatGPT-Zugriff widerrufen** kannst du alle Freigaben sofort beenden. Eine Freigabe läuft spätestens nach 30 Tagen ab. Änderungen des Serverpassworts oder der aktiven TOTP-Konfiguration machen bestehende Freigaben ungültig. Ein API-Schlüssel ist für die Verbindung nicht erforderlich.
 
 ## Firewall / Netzwerk
 
