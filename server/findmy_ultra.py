@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -4212,11 +4212,21 @@ def session_points(st: "State", se: dict) -> list[dict]:
 # weitergereicht und nirgends gespeichert.
 
 KEYCHAIN_OTV_COMMIT = "9a5543a629d20c683c3f8a0dc2edf6c0c7c17188"
+# FindMy.py-Fork: Seine pyproject nennt nur das Paket „findmy“. Die Unterpakete (util,
+# keychain, cloudkit, reports …) kommen beim Bauen nur aus einem git-Klon mit. Aus dem
+# GitHub-Archiv fehlten sie („cannot import name 'util'“). Deshalb wird das Archiv
+# selbst entpackt und der komplette findmy-Ordner eingesetzt; die Abhängigkeiten
+# (aus seiner pyproject) installiert pip.
+KEYCHAIN_FINDMY_ZIP = ("https://github.com/parawanderer/FindMy.py/archive/"
+                       "37d5ca0b4ab0143e53ca158d61cf6d5e18bd6ba8.zip")
 KEYCHAIN_PIP = [
-    "FindMy @ https://github.com/parawanderer/FindMy.py/archive/37d5ca0b4ab0143e53ca158d61cf6d5e18bd6ba8.zip",
+    "srp>=1.0.21,<2", "cryptography>=42", "beautifulsoup4>=4.12.3,<5", "aiohttp>=3.9.5,<4",
+    "bleak>=3.0.2,<3.1", "typing-extensions>=4.12.2,<5", "anisette>=1.2.4,<2", "protobuf>=5.28.1,<8",
+    "unicorn>=2.1,<3", "pycryptodome>=3.20", "PyYAML>=6",
+]
+KEYCHAIN_PIP_NODEPS = [  # machoadi ist ein flaches Paket; ohne Abhängigkeiten, sonst zieht es FindMy von PyPI
     "machoadi @ https://github.com/parawanderer/os-findmy-e/archive/"
     "595d39810639d750715babc30b063d4ac8f2c437.zip#subdirectory=tools/machoadi",
-    "pycryptodome>=3.20", "PyYAML>=6", "typing_extensions>=4.12",
 ]
 KEYCHAIN_OTV_FILES = [
     "exporter/__init__.py", "exporter/icloud.py", "exporter/device.py", "exporter/identity.py",
@@ -4458,7 +4468,8 @@ class KeychainImport:
         return self.home / "installed.json"
 
     def _pin(self) -> str:
-        return hashlib.sha1(json.dumps([KEYCHAIN_OTV_COMMIT, KEYCHAIN_PIP]).encode()).hexdigest()[:12]
+        return hashlib.sha1(json.dumps([KEYCHAIN_OTV_COMMIT, KEYCHAIN_PIP, KEYCHAIN_PIP_NODEPS,
+                                        KEYCHAIN_FINDMY_ZIP, 2]).encode()).hexdigest()[:12]
 
     def installed(self) -> bool:
         with contextlib.suppress(Exception):
@@ -4505,12 +4516,18 @@ class KeychainImport:
             if r.returncode != 0 or not py.exists():
                 raise RuntimeError("Python-venv konnte nicht angelegt werden (unter Debian/Ubuntu: "
                                    f"sudo apt install python3-venv). {(r.stderr or r.stdout).strip()[-300:]}")
-        self.text = "Lade FindMy.py (iCloud-Variante), Mac-Emulation und Hilfsmodule – einmalig, 1–3 Minuten …"
-        cmd = [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check", "--prefer-binary", *KEYCHAIN_PIP]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-        if r.returncode != 0:
-            raise RuntimeError("Installation fehlgeschlagen (Firewall? Benötigt github.com, codeload.github.com, "
-                               f"pypi.org, files.pythonhosted.org): {(r.stderr or r.stdout).strip()[-600:]}")
+        def pip(*args: str) -> None:
+            r = subprocess.run([str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                                "--prefer-binary", *args], capture_output=True, text=True, timeout=1800)
+            if r.returncode != 0:
+                raise RuntimeError("Installation fehlgeschlagen (Firewall? Benötigt github.com, codeload.github.com, "
+                                   f"pypi.org, files.pythonhosted.org): {(r.stderr or r.stdout).strip()[-600:]}")
+
+        self.text = "Lade Abhängigkeiten und Mac-Emulation – einmalig, 1–3 Minuten …"
+        pip(*KEYCHAIN_PIP)
+        pip("--no-deps", "--force-reinstall", *KEYCHAIN_PIP_NODEPS)
+        self.text = "Lade FindMy.py (iCloud-Variante) …"
+        self._install_findmy(py)
         self.text = "Lade die OpenTagViewer-Module …"
         base = f"https://raw.githubusercontent.com/wanderdev0/OpenTagViewer/{KEYCHAIN_OTV_COMMIT}/python/"
         import urllib.request
@@ -4520,6 +4537,44 @@ class KeychainImport:
             with urllib.request.urlopen(base + rel, timeout=60) as resp:  # noqa: S310 – feste https-URL
                 target.write_bytes(resp.read())
         secure_write(self.marker, json.dumps({"pin": self._pin(), "at": now(), "otv": KEYCHAIN_OTV_COMMIT}))
+
+    def _install_findmy(self, py: Path, url: str = KEYCHAIN_FINDMY_ZIP) -> None:
+        """Archiv laden, den kompletten findmy-Ordner in die site-packages der Umgebung legen."""
+        import shutil
+        import urllib.request
+        import zipfile
+        # Eine früher per pip installierte, unvollständige Fassung entfernen
+        subprocess.run([str(py), "-m", "pip", "uninstall", "-y", "-q", "FindMy"],
+                       capture_output=True, text=True, timeout=300)
+        r = subprocess.run([str(py), "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])"],
+                           capture_output=True, text=True, timeout=60)
+        site = Path(r.stdout.strip())
+        if r.returncode != 0 or not site.is_dir():
+            raise RuntimeError(f"site-packages der Umgebung nicht gefunden: {r.stderr.strip()[-300:]}")
+        with urllib.request.urlopen(url, timeout=120) as resp:  # noqa: S310 – feste https-URL
+            data = resp.read()
+        zf = zipfile.ZipFile(io.BytesIO(data))
+        files = {}
+        for name in zf.namelist():
+            parts = name.split("/")
+            # Archiv-Wurzel „FindMy.py-<commit>/findmy/…“
+            if len(parts) >= 3 and parts[1] == "findmy" and not name.endswith("/"):
+                files["/".join(parts[1:])] = name
+        if "findmy/__init__.py" not in files or "findmy/util/__init__.py" not in files:
+            raise RuntimeError("Das FindMy.py-Archiv enthält kein vollständiges findmy-Paket.")
+        target = site / "findmy"
+        tmp = site / "findmy.fmu-tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        for rel, name in files.items():
+            out = tmp / rel[len("findmy/"):]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(zf.read(name))
+        shutil.rmtree(target, ignore_errors=True)
+        tmp.rename(target)
+        chk = subprocess.run([str(py), "-I", "-c", "import findmy.util, findmy.keychain.session, "
+                              "findmy.cloudkit.beacons; print('ok')"], capture_output=True, text=True, timeout=120)
+        if chk.returncode != 0:
+            raise RuntimeError(f"FindMy.py (iCloud-Variante) lässt sich nicht laden: {chk.stderr.strip()[-500:]}")
 
     # --- Ablauf ---------------------------------------------------------------------
     async def start(self, apple_id: str | None, password: str | None) -> dict:
@@ -4625,7 +4680,7 @@ class KeychainImport:
                     await asyncio.wait_for(err_task, 5)
                 self.proc = None
             if not got_end and self.state not in ("idle",):
-                tail = "\n".join(self.log_tail[-6:])
+                tail = "\n".join(self.log_tail[-14:])
                 self._set(state="error", need=None,
                           error=f"Der Hilfsprozess wurde unerwartet beendet.\n{tail}".strip())
         except asyncio.CancelledError:
