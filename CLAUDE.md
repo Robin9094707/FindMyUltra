@@ -4,7 +4,7 @@ Diese Datei liest Claude Code in jeder neuen Sitzung automatisch. Sie fasst Aufb
 
 ## Projekt in einem Satz
 
-`server/findmy_ultra.py` ist eine einzige Python-Datei. Sie ortet die **eigenen** AirTags, Apple-Geräte und AirPods des Nutzers (Wo-ist-Netzwerk über FindMy.py, online über iCloud mit pyicloud), speichert alles in SQLite und stellt API, Web-App und Bark-Alarme bereit. `ios/` ist die passende SwiftUI-App mit Liquid Glass für iOS 26, gebaut per GitHub Action als unsignierte IPA zum Sideloaden.
+`server/findmy_ultra.py` ist eine einzige Python-Datei. Sie ortet die **eigenen** AirTags, Apple-Geräte, AirPods sowie (seit 1.7) Google-Find-Hub- und Samsung-SmartThings-Tracker des Nutzers (Wo-ist-Netzwerk über FindMy.py, online über iCloud mit pyicloud), speichert alles in SQLite und stellt API, Web-App und Bark-Alarme bereit. `ios/` ist die passende SwiftUI-App mit Liquid Glass für iOS 26, gebaut per GitHub Action als unsignierte IPA zum Sideloaden.
 
 Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten bitte auf Deutsch.
 
@@ -26,7 +26,7 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 
 ## Aufbau
 
-### Server (`server/findmy_ultra.py`, ca. 3.800 Zeilen, Abschnitte mit `═══`-Bannern)
+### Server (`server/findmy_ultra.py`, ca. 5.400 Zeilen, Abschnitte mit `═══`-Bannern)
 
 | Bereich | Wichtige Namen |
 |---|---|
@@ -39,13 +39,15 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 | Apple-Geräte | `apple_device_public` (führt online und offline zusammen, `best`), `airpods_case_status`, `airpods_separation`, `check_case_alerts`, `session_points` |
 | Auswertung | `compute_stays` (Aufenthalte mit Ausreißer-Toleranz) |
 | Benachrichtigung | `Notifier` (Bark, Stufen, Ruhezeit), `Alerts` |
+| Weitere Netze (1.7) | `Samsung` (Login über `ms-app://`-Rückleitung, SmartThings `execute`, ECIES mit Find-PIN), `GoogleServer` (GoogleFindMyTools in `data/google/venv`, `GOOGLE_BRIDGE_SOURCE`, `app_reports`), `networks_summary`, `ingest_network_reports`; Tracker liegen in `devices` mit `network`/`ext_id`, IDs über `network_device_id` |
 | HTTP | `build_app` (aiohttp, Middleware für Auth, alle Routen am Ende), `WEB_HTML` (eingebettete Web-App) |
 
 ### App (`ios/FindMyUltra/`)
 
 | Datei | Inhalt |
 |---|---|
-| `AppModel.swift` | zentraler `@Observable`-Zustand: Laden, Live-SSE, Fokus/Kamera, Verlauf, Aufzeichnungen, Apple-Geräte |
+| `AppModel.swift` | zentraler `@Observable`-Zustand: Laden, Live-SSE, Fokus/Kamera, Verlauf, Aufzeichnungen, Apple-Geräte; merkt sich `section`, `sheetPath`, `detent` |
+| `AppCache.swift` | letzter Stand (Objekte, Geräte, Status, Einstellungen) im Caches-Ordner → sofortiger Start ohne Splash |
 | `APIClient.swift` | HTTP, Upload, SSE, TLS-Pinning; `APIClient.seg()` kodiert Pfadsegmente |
 | `Models.swift` | alle Codable-Modelle (snake_case → camelCase automatisch) |
 | `Views/MapScreen.swift` | Vollbild-Karte + dauerhaftes Sheet (`FindSheet` in `RootView.swift`) |
@@ -53,6 +55,9 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 | `Views/AppleDevicesViews.swift` | Geräte-Tab, Gerätedetail, iCloud verbinden |
 | `Views/RecordingViews.swift` | Aufzeichnungen, Timeline, Case-Status-Karte, Datenquellen |
 | `Views/DeviceExtrasViews.swift` | Gerätestatus aus iCloud, Nachricht, Verloren-Modus, Rohdaten, Trennungsanzeige |
+| `Networks.swift` | `GoogleLink` (Spot → Server-Sync, Zugang übergeben, `inUse`), Netz-Filter-Logik, `mapItems`/`mapAppleDevices`/`isolating` (was die Karte zeigt), `locate(_:)` |
+| `Views/NetworkViews.swift` | Netz-Filter-Leiste, Google- und Samsung-Seiten, Login-WebViews |
+| `../Vendor/Spot/` | Google-Engine als Framework `SpotIntegration` (aus RJ TrackerApp, GPL-3.0); öffentliche API: `GoogleTrackerStore` |
 | `Views/ICloudKeysView.swift` | „AirTags aus iCloud holen“: Login, 2FA, Gerät + Code, Auswahl und Import (fragt `/api/icloud-keys` ab) |
 | `Views/Components.swift` | Pins, Haptik, Zeitformat (`findMyTime`, `ageColor`), Glas-Bausteine |
 
@@ -77,6 +82,13 @@ Navigation im Sheet: `model.sheetPath: [DeviceRoute]` mit den Flags `apple` und 
 - **FindMy.py `_login_mobileme()`** darf nur im Status AUTHENTICATED aufgerufen werden. Zum Auffrischen erst `_gsa_authenticate()`.
 - **iOS-Dateiauswahl:** Statt SwiftUI-`fileImporter` den eigenen `DocumentPicker` nutzen (`asCopy: true`, alle Dateitypen). Sonst blieb „Öffnen“ ausgegraut. Zusätzlich gibt es das Einfügen aus der Zwischenablage.
 - **Dieselbe Schlüsseldatei** darf nicht gleichzeitig Objekt (`item`) und Gerät (`apple_device`) sein. Der Server lehnt das mit 409 ab, damit beim Entfernen nichts verloren geht.
+- **Apple-Anmeldung (seit Okt. 2026):** Apple akzeptiert nur noch eine macOS-Identität. Der Server nutzt FindMy.py/Anisette.py aus den Forks von sacca97 (PR #279 / #6, feste Commits in `REQUIREMENTS_PINNED`, Installation ohne git aus GitHub-Archiven, Schritt 2 mit `--no-deps`) und Apples echte `CoreADI` aus dem iTunes-12.8.3-Installer im Unicorn-Emulator (`AppleRuntime`, eingebettete Quellen `APPLE_COREADI_SOURCES`/`APPLE_ADI_BRIDGE`, Auspacken in reinem Python: UDIF → xar → Payload per SHA-1 suchen, da das .pkg im HFS+-Abbild fragmentiert ist). Alte Android-Sitzungen erkennt `apple_session_is_mac` und verlangt eine neue Anmeldung. Kein `libs_path` mehr an `LocalAnisetteProvider`/`from_json` übergeben (Fork wirft sonst). Sobald FindMy.py offiziell eine Lösung veröffentlicht, auf die PyPI-Version zurückwechseln.
+- **Fremde Netze:** Gelöschte Google-/Samsung-Tracker stehen in `kv.network_ignored`, sonst legt die Synchronisierung sie wieder an. Alle Tracker-Code-Pfade (Apple-Polling, Registry) müssen `network != 'apple'` ignorieren.
+- **Spot-Engine und Hintergrundmodi:** `allowsBackgroundLocationUpdates = true` und `CBCentralManagerOptionRestoreIdentifierKey` ohne angemeldeten Hintergrundmodus (`location` bzw. `bluetooth-central`) beenden die App sofort. Die Engine prüft das über `SpotBackgroundModes` (`EngineSupport.swift`). Die App meldet bewusst keine Hintergrundmodi an. Die Engine startet erst, wenn Google eingerichtet ist (`GoogleLink.inUse`). `inUse` erkennt eine bestehende Anmeldung am Schlüssel `username` in der Suite `de.findmyultra.spot` – sonst funktioniert Google nach einem Update nicht mehr (Fehler aus 1.7.1).
+- **Karte:** Was angezeigt wird, entscheiden nur `mapItems` und `mapAppleDevices`. Im Geräte-Tab sind Apple-Geräte immer sichtbar, ist ein Verlauf oder eine Aufzeichnung offen (`isolating`), nur diese Spur.
+- **Verlauf-Cursor:** `track`/`cursor` klemmen sich per `didSet` in den gültigen Bereich. Nicht entfernen, ungültige Indizes ließen die Karte abstürzen.
+- **Workflows:** Pushes aus der Claude-Sitzung lösen keine `push`-Workflows aus. Über `pull_request` (offener PR) oder `workflow_dispatch` bauen.
+- **Spot-Pakete:** Versionen in `ios/project.yml` exakt lassen (Digest 1.12.0 passt nur zu SwiftECC 5.4.0).
 - **Aufbewahrung:** `Store.purge` schützt Zeiträume von Aufzeichnungen, damit Punkte darin nicht gelöscht werden.
 
 - **iCloud-Schlüsselabruf braucht einen FindMy.py-Fork** (parawanderer, mit `findmy.keychain`/`findmy.cloudkit`) und `machoadi`. Nie in die Haupt-Umgebung installieren, sonst ändert sich die normale Ortung. Er läuft in `data/icloud-keys/venv` als Hilfsprozess (JSON-Zeilen über stdin/stdout). Zum Aktualisieren die Pins `KEYCHAIN_PIP`/`KEYCHAIN_OTV_COMMIT` mit OpenTagViewers `python/pyproject.toml` abgleichen; geänderte Pins lösen automatisch eine Neuinstallation aus. Im Sitzungs-Proxy sind GitHub-Archive (403) gesperrt, lokal mit geklonten Repos testen. Aus Rechenzentrums-IPs antwortet Apple oft mit 503.

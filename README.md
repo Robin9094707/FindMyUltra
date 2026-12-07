@@ -1,13 +1,13 @@
 # FindMy Ultra
 
-Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Geräte und AirPods. Das Projekt besteht aus zwei Teilen:
+Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Geräte und AirPods – und seit 1.7 auch für **Google-Find-Hub-Tracker** und **Samsung Galaxy SmartTags**. Das Projekt besteht aus zwei Teilen:
 
 | Teil | Was | Version |
 |---|---|---|
-| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. | 1.7.0 |
-| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. | 1.7.0 |
+| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. Seit 1.7 zusätzlich Samsung SmartThings Find und Google Find Hub (Server-Fallback). | 1.9.0 |
+| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. Google Find Hub läuft direkt auf dem iPhone. | 1.9.0 |
 
-> **Neu in 1.7:** AirTags lassen sich **ohne Mac** direkt aus deinem iCloud-Schlüsselbund holen und mit einem Tipp importieren (nach dem Vorbild von [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer)). Schlüsseldateien (JSON, plist, OpenTagViewer-ZIP) gehen weiterhin.
+> **Neu in 1.9:** AirTags lassen sich **ohne Mac** direkt aus deinem iCloud-Schlüsselbund holen und mit einem Tipp importieren (nach dem Vorbild von [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer)). Schlüsseldateien (JSON, plist, OpenTagViewer-ZIP) gehen weiterhin.
 > Es nutzt inoffizielle Apple-Schnittstellen, die sich jederzeit ändern können. Verwende es nur für deine eigenen Geräte.
 
 ---
@@ -18,6 +18,8 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 - [Server](#server)
 - [iOS-App installieren](#ios-app-installieren)
 - [Funktionen](#funktionen)
+- [Google & Samsung (1.7)](#google--samsung-17)
+- [ChatGPT verbinden (MCP)](#chatgpt-verbinden-mcp)
 - [AirTags aus iCloud holen (ohne Mac)](#airtags-aus-icloud-holen-ohne-mac)
 - [Firewall / Netzwerk](#firewall--netzwerk)
 - [API](#api)
@@ -63,6 +65,7 @@ HOST = "0.0.0.0"     # "0.0.0.0" = ganzes Netzwerk, "127.0.0.1" = nur lokal
 | `--self-signed` | HTTPS mit selbstsigniertem Zertifikat (die App pinnt den Fingerabdruck) |
 | `--tls-cert/--tls-key` | eigenes Zertifikat |
 | `--trust-proxy` | hinter Caddy, nginx oder Cloudflare (`X-Forwarded-*`) |
+| `--mcp-public-url`, `--mcp-port` | Öffentliche HTTPS-Adresse für ChatGPT und lokaler MCP-Port (Standard 5072, auch per `FMU_MCP_PUBLIC_URL` / `FMU_MCP_PORT`) |
 | `--demo` | Demo-Daten ohne Apple (Objekte und Apple-Geräte) |
 | `--reset-password` | neues Admin-Passwort erzeugen |
 
@@ -158,6 +161,67 @@ Unter der Server-Adresse findest du Karte, Verlauf mit Zeitleiste, Apple-Login, 
 
 ---
 
+## Apple-Anmeldung seit Oktober 2026 (1.7.3)
+
+Seit etwa 12.10.2026 lehnt Apple Anmeldungen mit der bisherigen Android-Identität ab. Typische Meldung: „Email verification failed: This action could not be completed“, oder es fehlt danach der Ortungs-Token. Siehe [FindMy.py #278](https://github.com/malmeloo/FindMy.py/issues/278).
+
+**Ab 1.7.3 meldet sich der Server mit einer Mac-Identität an.** Das passiert automatisch:
+
+1. Beim ersten Start aktualisiert der Server seine Pakete in `./.venv`. Er nutzt die Kompatibilitäts-Stände aus FindMy.py PR #279 und Anisette.py PR #6, mit festen Commits, ohne git.
+2. Einmalig lädt er Apples offiziellen iTunes-12.8.3-Installer (~290 MB) direkt von Apple. Daraus holt er die Anmelde-Komponente `CoreADI` und prüft beide SHA-256-Summen. Gespeichert wird nur die Komponente (`data/apple_adi/`, ~1,6 MB), der Installer wird wieder gelöscht. 7-Zip ist nicht nötig. Den Fortschritt zeigt die App unter Ich → Netzwerke → Apple.
+3. In der App **einmal neu bei Apple anmelden** und die Zwei-Faktor-Bestätigung abschließen. Objekte, Schlüssel und Verlauf bleiben erhalten.
+
+Die Komponente läuft in einem x86-Emulator (Unicorn) und funktioniert daher auch auf ARM-Servern. Wer schon eine geprüfte `CoreADI.x86_64` hat, z. B. aus RJ TrackerApp `runtime/`, kann den Download sparen: Umgebungsvariable `FMU_MACOS_ADI=/pfad/CoreADI.x86_64` setzen. Ein eingetragener Anisette-Server wird nicht mehr verwendet, weil er eine Android-Identität liefert.
+
+Bei Fehlern **nicht mehrfach direkt hintereinander** anmelden, sonst sperrt Apple das Konto vorübergehend.
+
+## Google & Samsung (1.7)
+
+**Neu in 1.7.2:** Google-Tracker lassen sich wieder direkt am iPhone orten, auch wenn die Google-Anmeldung aus einer früheren Version stammt. Fehlt der Google-Zugang, sagt die App das jetzt klar, statt „0 neue Standorte“ zu melden.
+
+**Neu in 1.7.1:** Absturz beim Aktualisieren eines Google-Trackers behoben. Die App startet nach kurzem Wechsel nicht mehr bei null, sondern zeigt sofort den letzten Stand und die zuletzt geöffnete Ansicht. Im Geräte-Tab sind iPad, AirPods & Co. immer auf der Karte, unabhängig vom Netz-Filter. Ist ein Verlauf offen, zeigt die Karte nur diesen Tracker. Die Objektliste ist nach Netz gruppiert.
+
+Neben Apple gibt es jetzt zwei weitere **Ortungsnetze**. Alle Tracker landen als normale Objekte in der Datenbank: Karte, Verlauf, Aufenthalte, Alarme, Verloren-Modus, Wache und Export funktionieren für jedes Netz gleich. **Vorhandene Daten bleiben unverändert** – die Datenbank bekommt nur zwei neue Spalten (`network`, `ext_id`), bestehende Objekte gelten als „Apple“.
+
+**Netz-Filter:** In der Objektliste wählst du oben *Alle · Apple · Google · Samsung* (gedrückt halten = zusätzlich ein-/ausblenden). Auch im Karten-Menü (oben rechts) lassen sich die Netze einzeln zeigen. Pins von Google- und Samsung-Trackern tragen ein kleines G- bzw. S-Abzeichen. Unter **Ich → Netzwerke** lässt sich jedes Netz ganz ein- oder ausschalten.
+
+### Google Find Hub – direkt auf dem iPhone
+
+1. **Ich → Netzwerke → Google → „Bei Google anmelden“.** Die Anmeldung läuft auf der echten Google-Seite in der App. Token und Schlüssel bleiben im Schlüsselbund des iPhones.
+2. **„Schlüssel entsperren“** mit der Displaysperre (PIN/Muster) eines deiner Android-Geräte. Erst dann lassen sich Standorte entschlüsseln.
+3. Die App ortet deine Tracker, entschlüsselt die Standorte lokal und schickt sie an deinen Server („Standorte an den Server senden“, Standard: an). Optional: **„Gesammelten Verlauf mitsenden“** und pro Tracker **„Automatisch orten & Verlauf sammeln“**.
+4. Alternativ: vorhandene `secrets.json` (GoogleFindMyTools) importieren.
+
+**Fallbacks:** Antwortet Google im Modus „Adaptiv“ nicht, fragt die Engine automatisch „Alle Bereiche“ an. Bekommt die App gar keine Antwort, ortet der **Server** (wenn eingerichtet). Dafür in der App **„Zugang an Server übergeben“** tippen (oder eine `secrets.json` hochladen) – der Server lädt dann einmalig [GoogleFindMyTools](https://github.com/leonboe1/GoogleFindMyTools) in eine eigene Python-Umgebung (`data/google/`, braucht `python3-venv`, dauert ein paar Minuten). Modus *Automatisch*: Der Server ortet nur, wenn die App 30 Minuten nichts geliefert hat (z. B. iPhone im Hintergrund). *Immer* oder *Aus* sind ebenfalls wählbar.
+
+### Samsung SmartThings Find
+
+1. **Ich → Netzwerke → Samsung → „Mit Samsung-Konto anmelden“.** Die Samsung-Login-Seite öffnet sich in der App. Die Rückleitung (`ms-app://…`) wird automatisch abgefangen, der Server schließt die Anmeldung ab und lädt alle SmartTags. Bleibt sie hängen: Login in Safari öffnen und die `ms-app://`-Adresse unten einfügen.
+2. Ist in SmartThings „Standorte verschlüsseln“ aktiv, die **Samsung-Find-PIN** eintragen.
+3. Optional **„Standortverlauf von Samsung laden“**: Der Server holt zusätzlich die bei Samsung gespeicherten Standorte der letzten 7 Tage, damit nach einer Server-Pause keine Punkte fehlen. Abruf-Intervall einstellbar (Standard 2 Minuten).
+
+Zugangsdaten liegen nur auf deinem Server (`data/samsung/`, `data/google/`, Rechte 600). Ein entfernter Google-/Samsung-Tracker wird bei der nächsten Synchronisierung nicht wieder angelegt; „Alle Tracker wieder anzeigen“ holt ihn zurück.
+
+---
+
+## ChatGPT verbinden (MCP)
+
+FindMy Ultra 1.8 bietet einen persönlichen ChatGPT-Konnektor zum Lesen der auf deinem Server gespeicherten Tracker-Daten. Er zeigt den jeweils letzten empfangenen Standort mit Zeit und Genauigkeit, Standortverläufe mit einer interaktiven Zeitleiste, Aufenthalte, Alarme, Apple-Aufzeichnungen und den Synchronisierungsstatus. Der nächste Abruf aus den Ortungsnetzen folgt dem Zeitplan des Servers.
+
+1. Richte eine öffentliche HTTPS-Subdomain mit gültigem Zertifikat ein, z. B. `tracker.example.com`. Starte den vorhandenen Server mit deiner bisherigen Konfiguration und zusätzlich `--mcp-public-url https://tracker.example.com/mcp`. Der neue Listener läuft standardmäßig auf `127.0.0.1:5072`.
+2. Leite diese Subdomain ausschließlich an den MCP-Port weiter und erhalte den öffentlichen `Host`-Header. Der bestehende Anschluss für App und Admin-Oberfläche bleibt über seine bisherige Adresse erreichbar. Beispiel für Caddy auf demselben Rechner:
+
+   ```caddyfile
+   tracker.example.com {
+       reverse_proxy 127.0.0.1:5072
+   }
+   ```
+
+3. Öffne in FindMy Ultra **Ich → ChatGPT verbinden** und kopiere die MCP-Adresse. In [ChatGPT im Web](https://chatgpt.com/plugins) unter **Plugins → + → Benutzerdefinierten MCP-Server hinzufügen** eintragen. Wähle **OAuth oder keine Authentifizierung** (gemischter Modus) und aktiviere, soweit angezeigt, **Client-ID-Metadatendokument (CIMD)**. Die öffentliche Tool-Beschreibung erlaubt ChatGPT, die Werkzeuge zu finden. Zum Abruf der Daten fordert ChatGPT die Anmeldung an.
+4. Wähle **FindMy Ultra** im Chat aus und frage zum Beispiel „Zeig mir den Verlauf meines Schlüssel-AirTags von heute“. Die Anmeldeseite deiner Domain fragt den Benutzernamen und das Passwort deines **FindMy-Ultra-Serverkontos** ab, bei aktiviertem 2FA zusätzlich einen Code. Die zurückgesendete Freigabe erlaubt ChatGPT das Lesen der Tracker-Daten.
+
+Unter **Ich → ChatGPT verbinden → ChatGPT-Zugriff widerrufen** kannst du alle Freigaben sofort beenden. Eine Freigabe läuft spätestens nach 30 Tagen ab. Änderungen des Serverpassworts oder der aktiven TOTP-Konfiguration machen bestehende Freigaben ungültig. Ein API-Schlüssel ist für die Verbindung nicht erforderlich.
+
 ## AirTags aus iCloud holen (ohne Mac)
 
 Seit macOS 15 lassen sich AirTag-Schlüssel nicht mehr einfach am Mac auslesen. Wie [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer) (Exporter 1.5 / App 1.2) liest der Server sie deshalb **direkt aus deinem iCloud-Konto**. Du brauchst keinen Mac.
@@ -191,10 +255,15 @@ Der Server braucht fast nur **ausgehendes HTTPS (TCP 443)**.
 | eingehend | Server | **5070** TCP | App und Web-App |
 | ausgehend | `gsa.apple.com`, `setup.icloud.com`, `gateway.icloud.com` | 443 | Apple-Login und Offline-Standorte |
 | ausgehend | `idmsa.apple.com`, `*.icloud.com` | 443 | Online-Ortung (iCloud „Geräte suchen“) |
-| ausgehend | `anisette.dl.mikealmel.ooo` | 443 | einmalig beim ersten Login |
+| ausgehend | `secure-appldnld.apple.com` | 443 | einmalig: Apple-Installer für die Mac-Anmeldung (~290 MB, 1.7.3) |
+| ausgehend | `github.com`, `codeload.github.com` | 443 | Installation der Python-Pakete (FindMy.py/Anisette-Kompatibilität) |
 | ausgehend | `api.day.app` oder eigener Bark-Server | 443 | Push-Benachrichtigungen |
 | ausgehend | `nominatim.openstreetmap.org` | 443 | Adressen in Mitteilungen (optional) |
 | ausgehend | `pypi.org`, `files.pythonhosted.org` | 443 | Installation und Updates der Pakete |
+| ausgehend | `account.samsung.com`, `*.samsungosp.com` (Auth-Server), `api.smartthings.com`, `client.smartthings.com` | 443 | Samsung SmartThings Find (1.7) |
+| ausgehend | `android.clients.google.com`, `android.googleapis.com`, `spot-pa.googleapis.com`, `firebaseinstallations.googleapis.com`, `fcmregistrations.googleapis.com` | 443 | Google Find Hub, Server-Fallback (1.7) |
+| ausgehend | `mtalk.google.com` | **5228** TCP | Google-Antworten (FCM-Push) für den Server-Fallback |
+| ausgehend | `github.com`, `codeload.github.com` | 443 | einmaliger Download von GoogleFindMyTools |
 | ausgehend | `github.com`, `codeload.github.com`, `raw.githubusercontent.com` | 443 | einmalig: Bausteine für „AirTags aus iCloud holen“ |
 | ausgehend | `secure-appldnld.apple.com` | 443 | einmalig: Apples CoreADI (3,5 MB) für die Mac-Emulation |
 | ausgehend | `gsa.apple.com`, `*.icloud.com` (u. a. `p*-escrowproxy.icloud.com`, CloudKit) | 443 | „AirTags aus iCloud holen“ |
@@ -217,6 +286,7 @@ Alle Aufrufe brauchen `Authorization: Bearer <token>` (aus `POST /api/auth/login
 | Apple-Geräte | `GET/POST /api/apple-devices` · `POST /api/apple-devices/refresh` · `PATCH/DELETE /api/apple-devices/{id}` · `POST …/{id}/offline?role=main\|left\|right\|case` · `DELETE …/{id}/offline/{role}` · `POST …/{id}/sound` · `…/message` · `…/lost` · `GET …/{id}/raw` |
 | Aufzeichnungen | `GET/POST /api/apple-devices/{id}/sessions` · `GET /api/sessions/{sid}/points` · `POST /api/sessions/{sid}/stop` · `PATCH/DELETE /api/sessions/{sid}` |
 | iCloud | `POST /api/icloud/connect` · `/2fa/sms` · `/2fa/submit` · `/disconnect` |
+| Netze | `GET /api/networks` · Samsung: `POST /api/samsung/login` · `/complete` · `/logout` · `/sync` · `/refresh` · `POST/DELETE /api/samsung/pin` · Google: `POST/DELETE /api/google/secrets` · `POST /api/google/setup` · `/sync` · `/refresh` · `/app-reports` |
 | AirTags aus iCloud | `GET /api/icloud-keys` · `POST /api/icloud-keys/start` (`apple_id`, `password`) · `/answer` (`answer`) · `/import` (`ids`, `names`) · `/cancel` · `/forget` |
 | Export | `GET /export.gpx` · `/export.csv` · `/export.json` (`?since=&until=&device=`) |
 
@@ -234,7 +304,9 @@ ios/
   project.yml            # XcodeGen-Projekt
   FindMyUltra/           # SwiftUI-App (Liquid Glass, iOS 26)
     AppModel.swift, APIClient.swift, Models.swift
-    Views/               # Karte, Objekte, Geräte, Aufzeichnungen, Einstellungen …
+    Networks.swift       # Google-Sync (iPhone → Server), Netz-Filter
+    Views/               # Karte, Objekte, Geräte, Aufzeichnungen, Netzwerke, Einstellungen …
+  Vendor/Spot/           # Google-Find-Hub-Engine (Spot, GPL-3.0) als Framework
 .github/workflows/ios.yml  # baut die unsignierte IPA (macos-26 + macos-15)
 ```
 
@@ -253,4 +325,9 @@ ios/
 | iCloud-Abruf: „venv konnte nicht angelegt werden“ | `sudo apt install python3-venv` und erneut starten. |
 | iCloud-Abruf: Installation fehlgeschlagen | Firewall: `github.com`, `codeload.github.com`, `raw.githubusercontent.com`, `pypi.org`, `files.pythonhosted.org` freigeben. |
 | iCloud-Abruf: Gerätecode nicht akzeptiert | Apple meldet das manchmal auch bei richtigem Code. Denselben Code ruhig noch einmal versuchen. |
+| Samsung: „SmartThings Find ist nicht aktiv“ | Einmal in der SmartThings-App den Bereich „Find“ öffnen, dann „Geräteliste neu laden“. |
+| Samsung: keine Standorte, „PIN nötig“ | Samsung-Find-PIN unter Netzwerke → Samsung eintragen. |
+| Google: „Schlüssel noch gesperrt“ | „Schlüssel entsperren“ und die Displaysperre eines Android-Geräts eingeben. |
+| Google-Server-Ortung: Einrichtung schlägt fehl | `python3-venv` installieren, Firewall für `github.com`/`pypi.org` prüfen, dann „Server-Ortung einrichten“. |
+| Google-Server: „Zugang abgelehnt“ | In der App neu bei Google anmelden und „Zugang an Server übergeben“. |
 | Zugangsdaten vergessen | `server/data/credentials.json` löschen und den Server neu starten. |
