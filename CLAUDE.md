@@ -34,6 +34,7 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 | Datenbank | `Store`, Tabellen `devices` (`category`: `item` oder `apple_device`), `reports`, `online_reports`, `apple_devices`, `recordings`, `notifications`, `polls`, `sessions` (**Login-Sitzungen!**), `kv` |
 | Auth | `Credentials` (`credentials.json`, löschen ⇒ neu erzeugt), TOTP, `WebAuthn` (Passkeys, eigener CBOR-Parser) |
 | Wo-ist-Abruf | `Apple` (Login + 2FA), `Registry` (Schlüssel), `fetch_combined` (bündelt Schlüssel aller Geräte), `index_range`, `run_poll`, `scheduler` (Schnell-Abruf, 24 h, 7 Tage) |
+| AirTags aus iCloud (ohne Mac) | `KeychainImport` (Zustände idle/installing/running/waiting/ready/error), `KEYCHAIN_HELPER` (eingebettetes Hilfsskript), `KEYCHAIN_PIP`/`KEYCHAIN_OTV_COMMIT` (gepinnte Versionen), Routen `/api/icloud-keys*`; `parse_otv_zip` für OpenTagViewer-ZIPs; `Registry.import_plist`/`add_accessory` |
 | Online-Ortung | `OnlineDevices` (pyicloud: connect → 2FA → vertrauenswürdige Sitzung in `data/icloud/`; `_parse` liefert `extra` und bereinigte `raw`-Daten) |
 | Apple-Geräte | `apple_device_public` (führt online und offline zusammen, `best`), `airpods_case_status`, `airpods_separation`, `check_case_alerts`, `session_points` |
 | Auswertung | `compute_stays` (Aufenthalte mit Ausreißer-Toleranz) |
@@ -52,6 +53,7 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 | `Views/AppleDevicesViews.swift` | Geräte-Tab, Gerätedetail, iCloud verbinden |
 | `Views/RecordingViews.swift` | Aufzeichnungen, Timeline, Case-Status-Karte, Datenquellen |
 | `Views/DeviceExtrasViews.swift` | Gerätestatus aus iCloud, Nachricht, Verloren-Modus, Rohdaten, Trennungsanzeige |
+| `Views/ICloudKeysView.swift` | „AirTags aus iCloud holen“: Login, 2FA, Gerät + Code, Auswahl und Import (fragt `/api/icloud-keys` ab) |
 | `Views/Components.swift` | Pins, Haptik, Zeitformat (`findMyTime`, `ageColor`), Glas-Bausteine |
 
 Navigation im Sheet: `model.sheetPath: [DeviceRoute]` mit den Flags `apple` und `recording`.
@@ -76,6 +78,8 @@ Navigation im Sheet: `model.sheetPath: [DeviceRoute]` mit den Flags `apple` und 
 - **iOS-Dateiauswahl:** Statt SwiftUI-`fileImporter` den eigenen `DocumentPicker` nutzen (`asCopy: true`, alle Dateitypen). Sonst blieb „Öffnen“ ausgegraut. Zusätzlich gibt es das Einfügen aus der Zwischenablage.
 - **Dieselbe Schlüsseldatei** darf nicht gleichzeitig Objekt (`item`) und Gerät (`apple_device`) sein. Der Server lehnt das mit 409 ab, damit beim Entfernen nichts verloren geht.
 - **Aufbewahrung:** `Store.purge` schützt Zeiträume von Aufzeichnungen, damit Punkte darin nicht gelöscht werden.
+
+- **iCloud-Schlüsselabruf braucht einen FindMy.py-Fork** (parawanderer, mit `findmy.keychain`/`findmy.cloudkit`) und `machoadi`. Nie in die Haupt-Umgebung installieren, sonst ändert sich die normale Ortung. Er läuft in `data/icloud-keys/venv` als Hilfsprozess (JSON-Zeilen über stdin/stdout). Zum Aktualisieren die Pins `KEYCHAIN_PIP`/`KEYCHAIN_OTV_COMMIT` mit OpenTagViewers `python/pyproject.toml` abgleichen; geänderte Pins lösen automatisch eine Neuinstallation aus. Im Sitzungs-Proxy sind GitHub-Archive (403) gesperrt, lokal mit geklonten Repos testen. Aus Rechenzentrums-IPs antwortet Apple oft mit 503.
 
 ## Fachliche Hinweise
 

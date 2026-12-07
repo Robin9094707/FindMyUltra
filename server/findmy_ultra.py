@@ -12,8 +12,10 @@ Funktionen
 ----------
 * Apple-Anmeldung über die API (App oder Web) inkl. 2FA (vertrauenswürdiges
   Gerät oder SMS). Die Sitzung bleibt gespeichert.
-* Import der Schlüssel-Dateien (FindMy.py-/export-findmy-JSON oder
-  entschlüsselte .plist).
+* AirTags ohne Mac direkt aus dem iCloud-Schlüsselbund holen (nach dem Vorbild
+  von OpenTagViewer): Apple-ID + 2FA, Gerätecode, Auswahl, automatischer Import.
+* Import der Schlüssel-Dateien (FindMy.py-/export-findmy-JSON, entschlüsselte
+  .plist oder OpenTagViewer-ZIP).
 * Effizienter Abruf: Schlüssel aller Geräte werden in gemeinsamen Anfragen
   gebündelt; Schnell-Abruf (letzte Stunden), Tages-Scan und 7-Tage-Voll-Scan,
   damit auch nachgereichte Batch-Berichte landen.
@@ -117,7 +119,7 @@ from urllib.parse import quote, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -1192,6 +1194,8 @@ def parse_key_file(raw: bytes, filename: str = "") -> list[tuple[Any, dict]]:
     from findmy import FindMyAccessory, FixedRollingKeyPairAccessory
 
     out: list[tuple[Any, dict]] = []
+    if raw[:2] == b"PK":
+        return parse_otv_zip(raw)
     text = raw.lstrip()
     if text[:1] in (b"{", b"["):
         data = json.loads(raw.decode("utf-8-sig"))
@@ -1216,6 +1220,48 @@ def parse_key_file(raw: bytes, filename: str = "") -> list[tuple[Any, dict]]:
         out.append((FindMyAccessory.from_plist(pl, name=name), {"name": name}))
         return out
     raise ValueError("Datei ist weder FindMy.py-JSON noch entschlüsselte .plist")
+
+
+def parse_otv_zip(raw: bytes) -> list[tuple[Any, dict]]:
+    """
+    OpenTagViewer-Export (.zip): OwnedBeacons/<id>.plist, BeaconNamingRecord/<id>/<x>.plist
+    (Name/Emoji) und optional KeyAlignmentRecords/<id>/<x>.plist.
+    """
+    import zipfile
+    from findmy import FindMyAccessory
+
+    zf = zipfile.ZipFile(io.BytesIO(raw))
+    if any(i.flag_bits & 0x1 for i in zf.infolist()):
+        raise ValueError("Die ZIP ist mit Passwort geschützt. Im OpenTagViewer-Exporter ohne Passwort "
+                         "exportieren (CLI: --no-password) – oder direkt „AirTags aus iCloud holen“ nutzen.")
+    owned: dict[str, dict] = {}
+    naming: dict[str, dict] = {}
+    align: dict[str, bytes] = {}
+    for info in zf.infolist():
+        parts = [p for p in info.filename.replace("\\", "/").split("/") if p and not p.startswith(".")]
+        if info.is_dir() or not parts or not parts[-1].lower().endswith(".plist") or "__MACOSX" in parts:
+            continue
+        data = zf.read(info)
+        if len(parts) >= 2 and parts[-2] == "OwnedBeacons":
+            with contextlib.suppress(Exception):
+                pl = plistlib.loads(data)
+                if isinstance(pl, dict) and "privateKey" in pl:
+                    owned[str(pl.get("identifier") or Path(parts[-1]).stem).upper()] = pl
+        elif len(parts) >= 3 and parts[-3] == "BeaconNamingRecord":
+            with contextlib.suppress(Exception):
+                pl = plistlib.loads(data)
+                naming[str(pl.get("associatedBeacon") or parts[-2]).upper()] = pl
+        elif len(parts) >= 3 and parts[-3] == "KeyAlignmentRecords":
+            align[str(parts[-2]).upper()] = data
+    if not owned:
+        raise ValueError("Keine OwnedBeacons-Schlüssel in der ZIP gefunden (OpenTagViewer-Export?)")
+    out: list[tuple[Any, dict]] = []
+    for bid, pl in owned.items():
+        nm = naming.get(bid) or {}
+        name = nm.get("name") or None
+        acc = FindMyAccessory.from_plist(pl, align.get(bid), name=name)
+        out.append((acc, {"name": name, "emoji": nm.get("emoji") or None}))
+    return out
 
 
 class Registry:
@@ -1274,31 +1320,38 @@ class Registry:
                 self.save(t)
 
     def import_bytes(self, raw: bytes, filename: str = "", category: str = "item") -> list[dict]:
-        added = []
-        for acc, meta in parse_key_file(raw, filename):
-            did = accessory_id(acc)
-            existing = self.tracked.get(did)
-            if existing and alignment_of(existing.accessory) > alignment_of(acc):
-                acc = existing.accessory  # neuere Ausrichtung behalten
-            t = existing or Tracked(did, acc)
-            t.accessory = acc
-            t.last_quick = t.last_day = t.last_full = 0.0
-            self.tracked[did] = t
-            self.save(t, emoji=meta.get("emoji"))
-            name = meta.get("name") or acc.name or getattr(acc, "model", None) or did[:8]
-            new = not self.st.store.device_row(did)
-            self.st.store.upsert_device(did, name, getattr(acc, "model", None), meta.get("emoji"),
-                                        getattr(acc, "serial_number", None), self._kind(acc))
-            if not new and meta.get("emoji"):
-                self.st.store.update_device(did, emoji=meta["emoji"])
-            if category != "item":
-                row = self.st.store.device_row(did)
-                alerts = row["alerts"] if row else copy.deepcopy(DEFAULT_ALERTS)
-                if new:
-                    alerts["battery"]["enabled"] = False  # Statusbyte bei Apple-Geräten nicht aussagekräftig
-                self.st.store.update_device(did, category=category, alerts=alerts)
-            added.append({"id": did, "name": name, "new": new})
-        return added
+        return [self.add_accessory(acc, meta, category) for acc, meta in parse_key_file(raw, filename)]
+
+    def import_plist(self, owned: bytes, alignment: bytes | None, name: str | None,
+                     emoji: str | None, category: str = "item") -> dict:
+        """Entschlüsselte OwnedBeacons-plist (+ optional KeyAlignmentRecord) importieren."""
+        from findmy import FindMyAccessory
+        acc = FindMyAccessory.from_plist(owned, alignment or None, name=name)
+        return self.add_accessory(acc, {"name": name, "emoji": emoji}, category)
+
+    def add_accessory(self, acc: Any, meta: dict, category: str = "item") -> dict:
+        did = accessory_id(acc)
+        existing = self.tracked.get(did)
+        if existing and alignment_of(existing.accessory) > alignment_of(acc):
+            acc = existing.accessory  # neuere Ausrichtung behalten
+        t = existing or Tracked(did, acc)
+        t.accessory = acc
+        t.last_quick = t.last_day = t.last_full = 0.0
+        self.tracked[did] = t
+        self.save(t, emoji=meta.get("emoji"))
+        name = meta.get("name") or acc.name or getattr(acc, "model", None) or did[:8]
+        new = not self.st.store.device_row(did)
+        self.st.store.upsert_device(did, name, getattr(acc, "model", None), meta.get("emoji"),
+                                    getattr(acc, "serial_number", None), self._kind(acc))
+        if not new and meta.get("emoji"):
+            self.st.store.update_device(did, emoji=meta["emoji"])
+        if category != "item":
+            row = self.st.store.device_row(did)
+            alerts = row["alerts"] if row else copy.deepcopy(DEFAULT_ALERTS)
+            if new:
+                alerts["battery"]["enabled"] = False  # Statusbyte bei Apple-Geräten nicht aussagekräftig
+            self.st.store.update_device(did, category=category, alerts=alerts)
+        return {"id": did, "name": name, "new": new}
 
     def remove(self, did: str) -> None:
         self.tracked.pop(did, None)
@@ -1958,6 +2011,573 @@ def session_points(st: "State", se: dict) -> list[dict]:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+#  AirTags aus iCloud holen (ohne Mac) – nach dem Vorbild von OpenTagViewer
+# ════════════════════════════════════════════════════════════════════════════
+#
+# Seit macOS 15 lassen sich die AirTag-Schlüssel nicht mehr einfach am Mac
+# auslesen. OpenTagViewer (github.com/wanderdev0/OpenTagViewer, MIT) liest sie
+# deshalb direkt aus dem iCloud-Konto: Anmeldung als emulierter Mac (Apples
+# CoreADI unter Unicorn, „machoadi“), 2FA, dann wird der iCloud-Schlüsselbund mit
+# dem Code (PIN/Passwort) eines eigenen Apple-Geräts entsperrt (Escrow-Recovery,
+# nur lesend) und die „BeaconStore“-Einträge aus CloudKit werden entschlüsselt.
+#
+# Diese Teile brauchen eine eigene FindMy.py-Variante (Fork von parawanderer). Damit
+# die normale Ortung davon unberührt bleibt, läuft alles in einer getrennten
+# Umgebung unter data/icloud-keys/ als Hilfsprozess. Der Server spricht mit ihm
+# zeilenweise über JSON (stdin/stdout). Passwort und Geräte-Code werden nur
+# weitergereicht und nirgends gespeichert.
+
+KEYCHAIN_OTV_COMMIT = "9a5543a629d20c683c3f8a0dc2edf6c0c7c17188"
+KEYCHAIN_PIP = [
+    "FindMy @ https://github.com/parawanderer/FindMy.py/archive/37d5ca0b4ab0143e53ca158d61cf6d5e18bd6ba8.zip",
+    "machoadi @ https://github.com/parawanderer/os-findmy-e/archive/"
+    "595d39810639d750715babc30b063d4ac8f2c437.zip#subdirectory=tools/machoadi",
+    "pycryptodome>=3.20", "PyYAML>=6", "typing_extensions>=4.12",
+]
+KEYCHAIN_OTV_FILES = [
+    "exporter/__init__.py", "exporter/icloud.py", "exporter/device.py", "exporter/identity.py",
+    "exporter/macadi.py", "opentagviewer_export/__init__.py", "opentagviewer_export/hardware.py",
+    "opentagviewer_export/bundle.py", "opentagviewer_export/keyfiles.py",
+    "opentagviewer_export/passcode.py", "opentagviewer_export/zipsink.py",
+]
+
+KEYCHAIN_HELPER = r'''
+"""FindMy Ultra – Hilfsprozess: AirTag-Schlüssel aus iCloud lesen (wird vom Server gestartet)."""
+import asyncio, base64, datetime as dt, json, logging, plistlib, sys
+from pathlib import Path
+
+HOME = Path(sys.argv[1])
+sys.path.insert(0, str(HOME / "otv"))
+logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+OUT = sys.stdout
+
+
+def send(**m):
+    OUT.write(json.dumps(m, ensure_ascii=False, default=str) + "\n")
+    OUT.flush()
+
+
+async def read():
+    line = await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
+    if not line:
+        raise SystemExit(0)
+    msg = json.loads(line)
+    if msg.get("cancel"):
+        raise SystemExit(0)
+    return msg.get("answer")
+
+
+async def ask(what, **kw):
+    send(t="need", what=what, **kw)
+    return await read()
+
+
+def naive(v):
+    if isinstance(v, dt.datetime) and v.tzinfo is not None:
+        return v.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    if isinstance(v, dict):
+        return {k: naive(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [naive(x) for x in v]
+    return v
+
+
+def b64plist(d):
+    return base64.b64encode(plistlib.dumps(naive(d), fmt=plistlib.FMT_BINARY)).decode() if d else None
+
+
+async def main():
+    first = await read() or {}
+    from exporter import icloud
+    from exporter.identity import written_by_opentagviewer
+    from findmy import InvalidCredentialsError
+    from findmy.errors import MobileMeDelegateError
+    from findmy.keychain.recovery import RecoveryError
+
+    ident = HOME / "device-identity.json"
+    send(t="status", text="Mac-Emulation wird vorbereitet (beim ersten Mal lädt sie Apples CoreADI, ca. 3,5 MB) …")
+    account = await asyncio.to_thread(icloud.make_account, identity_path=ident)
+    send(t="info", serial=account.serial)
+    pending = {}
+
+    async def choose(methods):
+        if len(methods) == 1:
+            return 0
+        r = await ask("factor", options=list(methods))
+        if r is None:
+            raise SystemExit(0)
+        return int(r)
+
+    async def get_code():
+        if "code" in pending:
+            return pending.pop("code")
+        r = await ask("code")
+        r = r if isinstance(r, dict) else {"code": r}
+        if not r.get("code"):
+            raise SystemExit(0)
+        return str(r["code"]).strip()
+
+    async def retry_credentials(_e, attempt):
+        r = await ask("credentials", attempt=attempt + 1, max=icloud.MAX_LOGIN_ATTEMPTS,
+                      error="Apple hat Apple-ID oder Passwort abgelehnt.")
+        if not isinstance(r, dict) or not r.get("password"):
+            return None
+        return str(r.get("apple_id") or first.get("apple_id")), str(r["password"])
+
+    async def retry_code(e, attempt):
+        r = await ask("code", attempt=attempt + 1, error=f"Code nicht akzeptiert: {e}")
+        if not r:
+            return None
+        r = r if isinstance(r, dict) else {"code": r}
+        if r.get("resend"):
+            return icloud.CODE_RESEND
+        pending["code"] = str(r.get("code") or "").strip()
+        return icloud.CODE_AGAIN
+
+    try:
+        send(t="status", text="Anmeldung bei Apple …")
+        try:
+            await icloud.log_in(account, str(first.get("apple_id") or ""), str(first.get("password") or ""),
+                                choose_second_factor=choose, get_code=get_code,
+                                retry_credentials=retry_credentials, retry_code=retry_code,
+                                announce=lambda text: send(t="status", text=text))
+        except MobileMeDelegateError as e:
+            text = icloud.not_a_terms_problem(e) or (
+                "Apple hat die Anmeldung angenommen, iCloud aber nicht geöffnet – meist müssen neue "
+                "Nutzungsbedingungen bestätigt werden. Melde dich einmal auf icloud.com oder am iPhone an, "
+                f"bestätige sie und versuche es erneut.\n\nApple: {e}")
+            send(t="error", kind="delegate", text=text)
+            return
+        finally:
+            first.pop("password", None)
+        icloud.remember(account, ident)
+        send(t="status", text="Angemeldet – iCloud-Schlüsselbund wird geöffnet …")
+        async with await icloud.open_client(account) as client:
+            options = await client.recovery_options()
+            rec = [r for r in options.recoverable if not written_by_opentagviewer(r.serial)]
+            if not rec:
+                send(t="error", kind="no_device", text=(
+                    "In diesem Konto wurde kein Gerät gefunden, mit dessen Code sich der iCloud-Schlüsselbund "
+                    "entsperren lässt. Ist auf einem iPhone/Mac der iCloud-Schlüsselbund aktiv?"
+                    + ("" if options.viability_is_trustworthy else
+                       " Apple meldete gar nichts als nutzbar – das ist oft nur vorübergehend, bitte später erneut versuchen.")))
+                return
+            opts = [{"label": r.describe(), "name": r.device_name, "model": r.device_model,
+                     "serial": r.serial, "date": r.escrowed_at.timestamp() if r.escrowed_at else None}
+                    for r in rec]
+            idx = await ask("device", options=opts)
+            if idx is None:
+                raise SystemExit(0)
+            chosen = rec[int(idx)]
+            nxt = {}
+
+            async def ask_pass(attempt):
+                if "p" in nxt:
+                    return nxt.pop("p")
+                p = await ask("passcode", attempt=attempt, max=icloud.MAX_UNLOCK_ATTEMPTS, device=chosen.describe())
+                if not p:
+                    raise SystemExit(0)
+                return str(p)
+
+            async def rejected(e, attempt):
+                p = await ask("passcode", attempt=attempt + 1, max=icloud.MAX_UNLOCK_ATTEMPTS,
+                              device=chosen.describe(),
+                              error="Nicht akzeptiert. Apple meldet das manchmal auch bei richtigem Code – "
+                                    f"derselbe Code darf noch einmal versucht werden.\n\n{e}")
+                if not p:
+                    return False
+                nxt["p"] = str(p)
+                return True
+
+            send(t="status", text="Schlüsselbund wird entsperrt …")
+            await icloud.unlock(client, chosen, ask_pass, rejected)
+            send(t="status", text="Entsperrt – AirTags werden aus iCloud gelesen und entschlüsselt …")
+            fetched = await icloud.fetch(client)
+        cands = []
+        for c in fetched.candidates:
+            cands.append({"beacon_id": c.beacon_id, "name": c.name, "emoji": c.emoji, "hardware": c.hardware,
+                          "serial_number": c.serial_number, "model": c.owned_beacon.get("model"),
+                          "paired_at": c.paired_at.timestamp() if c.paired_at else None,
+                          "has_alignment": c.has_alignment, "owned_beacon": b64plist(c.owned_beacon),
+                          "alignment": b64plist(c.key_alignment_record)})
+        send(t="result", candidates=cands,
+             skipped=[{"beacon_id": s.beacon_id, "reason": s.reason} for s in fetched.skipped],
+             undecryptable=fetched.undecryptable)
+    except InvalidCredentialsError as e:
+        send(t="error", kind="credentials", text=f"Apple-ID, Passwort oder Code abgelehnt: {e}")
+    except RecoveryError as e:
+        send(t="error", kind="passcode", text=f"Der Schlüsselbund konnte nicht entsperrt werden: {e}")
+    except icloud.ExportSourceError as e:
+        send(t="error", kind="source", text=str(e))
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        declining = icloud.apple_is_declining(e)
+        if declining is not None:
+            send(t="error", kind="apple_declining", text="Apple lehnt die Anmeldung gerade ab (HTTP "
+                 f"{declining.status_code}). Das liegt nicht an deinen Daten – bitte etwas später erneut versuchen."
+                 f"\n\n{icloud.describe_apple_declining(declining)}")
+        else:
+            logging.exception("Unerwarteter Fehler")
+            send(t="error", kind="unexpected", text=f"{type(e).__name__}: {e}")
+    finally:
+        await account.close()
+
+
+asyncio.run(main())
+'''
+
+
+class KeychainImport:
+    """
+    Liest die AirTags (und anderes „Wo ist?“-Zubehör) direkt aus dem iCloud-Konto und
+    importiert die ausgewählten als Objekte – ganz ohne Mac.
+
+    Ablauf (Zustände): idle → installing → running ⇄ waiting (Apple-ID/2FA/Gerät/Code)
+    → ready (Auswahl) → done. Fehler landen in error. Die entschlüsselten Schlüssel liegen
+    bis zum Import nur im Arbeitsspeicher und verfallen nach 30 Minuten.
+    """
+
+    ANSWER_TIMEOUT = 600   # so lange wird auf eine Eingabe gewartet
+    RESULT_TTL = 1800
+
+    def __init__(self, st: "State") -> None:
+        self.st = st
+        self.home = DATA_DIR / "icloud-keys"
+        self.task: asyncio.Task | None = None
+        self.proc: Any = None
+        self.answers: asyncio.Queue = asyncio.Queue()
+        self.lock = asyncio.Lock()
+        self._reset()
+
+    def _reset(self) -> None:
+        self.state = "idle"
+        self.text: str | None = None
+        self.error: str | None = None
+        self.error_kind: str | None = None
+        self.need: dict | None = None
+        self.serial: str | None = None
+        self.candidates: list[dict] = []
+        self.skipped: list[dict] = []
+        self.undecryptable = 0
+        self.result_at: float | None = None
+        self.imported: list[dict] = []
+        self.log_tail: list[str] = []
+
+    # --- Status ---------------------------------------------------------------------
+    @property
+    def venv_python(self) -> Path:
+        return self.home / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    @property
+    def marker(self) -> Path:
+        return self.home / "installed.json"
+
+    def _pin(self) -> str:
+        return hashlib.sha1(json.dumps([KEYCHAIN_OTV_COMMIT, KEYCHAIN_PIP]).encode()).hexdigest()[:12]
+
+    def installed(self) -> bool:
+        with contextlib.suppress(Exception):
+            return (self.venv_python.exists()
+                    and json.loads(self.marker.read_text("utf-8")).get("pin") == self._pin())
+        return False
+
+    def _expire(self) -> None:
+        if self.state == "ready" and self.result_at and now() - self.result_at > self.RESULT_TTL:
+            self._reset()
+            self.error = "Die Auswahl ist abgelaufen (30 Minuten) – bitte erneut abrufen."
+
+    def status(self) -> dict:
+        self._expire()
+        acc = getattr(self.st.apple, "account", None)
+        saved_user = getattr(acc, "_username", None)
+        return {
+            "state": self.state, "text": self.text, "error": self.error, "error_kind": self.error_kind,
+            "need": self.need, "serial": self.serial, "installed": self.installed(),
+            "demo": bool(self.st.args.demo),
+            "saved_apple_id": saved_user, "saved_password": bool(getattr(acc, "_password", None)),
+            "candidates": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.candidates],
+            "skipped": self.skipped, "undecryptable": self.undecryptable,
+            "imported": self.imported, "expires_at": (self.result_at + self.RESULT_TTL) if self.result_at else None,
+        }
+
+    def _set(self, **kw: Any) -> None:
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.st.hub.publish("keychain", {"state": self.state})
+
+    # --- Umgebung einrichten (einmalig) ----------------------------------------------
+    def _ensure_env(self) -> None:
+        if self.installed():
+            return
+        self.home.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.home, 0o700)
+        py = self.venv_python
+        if not py.exists():
+            self.text = "Eigene Python-Umgebung wird angelegt …"
+            r = subprocess.run([sys.executable, "-m", "venv", str(self.home / "venv")],
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode != 0 or not py.exists():
+                raise RuntimeError("Python-venv konnte nicht angelegt werden (unter Debian/Ubuntu: "
+                                   f"sudo apt install python3-venv). {(r.stderr or r.stdout).strip()[-300:]}")
+        self.text = "Lade FindMy.py (iCloud-Variante), Mac-Emulation und Hilfsmodule – einmalig, 1–3 Minuten …"
+        cmd = [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check", "--prefer-binary", *KEYCHAIN_PIP]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0:
+            raise RuntimeError("Installation fehlgeschlagen (Firewall? Benötigt github.com, codeload.github.com, "
+                               f"pypi.org, files.pythonhosted.org): {(r.stderr or r.stdout).strip()[-600:]}")
+        self.text = "Lade die OpenTagViewer-Module …"
+        base = f"https://raw.githubusercontent.com/wanderdev0/OpenTagViewer/{KEYCHAIN_OTV_COMMIT}/python/"
+        import urllib.request
+        for rel in KEYCHAIN_OTV_FILES:
+            target = self.home / "otv" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with urllib.request.urlopen(base + rel, timeout=60) as resp:  # noqa: S310 – feste https-URL
+                target.write_bytes(resp.read())
+        secure_write(self.marker, json.dumps({"pin": self._pin(), "at": now(), "otv": KEYCHAIN_OTV_COMMIT}))
+
+    # --- Ablauf ---------------------------------------------------------------------
+    async def start(self, apple_id: str | None, password: str | None) -> dict:
+        async with self.lock:
+            if self.state in ("installing", "running", "waiting"):
+                raise ValueError("Ein Abruf läuft bereits – erst abbrechen oder abschließen.")
+            acc = getattr(self.st.apple, "account", None)
+            saved_user, saved_pw = getattr(acc, "_username", None), getattr(acc, "_password", None)
+            apple_id = (apple_id or saved_user or "").strip()
+            if not password and saved_pw and saved_user and apple_id.lower() == str(saved_user).lower():
+                password = saved_pw   # einmalig, ausdrücklich vom Nutzer angestoßen
+            if not apple_id or not password:
+                raise ValueError("Apple-ID und Passwort angeben.")
+            self._reset()
+            self.answers = asyncio.Queue()
+            self._set(state="installing" if not (self.installed() or self.st.args.demo) else "running",
+                      text="Wird vorbereitet …")
+            self.task = asyncio.create_task(self._run(apple_id, password))
+        return self.status()
+
+    async def answer(self, value: Any) -> dict:
+        if self.state != "waiting":
+            raise ValueError("Gerade wird keine Eingabe erwartet.")
+        self.need = None
+        self._set(state="running", text="Wird an Apple gesendet …")
+        await self.answers.put(value)
+        return self.status()
+
+    async def cancel(self) -> dict:
+        task, proc = self.task, self.proc
+        if proc and proc.returncode is None:
+            with contextlib.suppress(Exception):
+                proc.stdin.write(b'{"cancel": true}\n')
+                await proc.stdin.drain()
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+        self._reset()
+        self._set(state="idle")
+        return self.status()
+
+    async def _run(self, apple_id: str, password: str) -> None:
+        try:
+            if self.st.args.demo:
+                await self._run_demo()
+                return
+            if not self.installed():
+                self._set(state="installing")
+                await asyncio.to_thread(self._ensure_env)
+            helper = self.home / "helper.py"
+            secure_write(helper, KEYCHAIN_HELPER)
+            self._set(state="running", text="Hilfsprozess startet …")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+            env.update(PYTHONIOENCODING="utf-8", PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1")
+            self.proc = proc = await asyncio.create_subprocess_exec(
+                str(self.venv_python), "-I", str(helper), str(self.home),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env=env, limit=64 * 1024 * 1024)
+            proc.stdin.write((json.dumps({"answer": {"apple_id": apple_id, "password": password}}) + "\n").encode())
+            password = ""
+            await proc.stdin.drain()
+            err_task = asyncio.create_task(self._drain_stderr(proc))
+            got_end = False
+            try:
+                while True:
+                    line = await proc.stdout.readline()
+                    if not line:
+                        break
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    t = msg.get("t")
+                    if t == "status":
+                        self._set(state="running", text=msg.get("text"))
+                    elif t == "info":
+                        self.serial = msg.get("serial")
+                    elif t == "need":
+                        msg.pop("t", None)
+                        self._set(state="waiting", need=msg, text=None)
+                        try:
+                            ans = await asyncio.wait_for(self.answers.get(), timeout=self.ANSWER_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            self._set(state="error", need=None, error="Zu lange keine Eingabe – abgebrochen.")
+                            got_end = True
+                            break
+                        proc.stdin.write((json.dumps({"answer": ans}) + "\n").encode())
+                        await proc.stdin.drain()
+                    elif t == "result":
+                        self._accept_result(msg)
+                        got_end = True
+                    elif t == "error":
+                        self._set(state="error", need=None, error=msg.get("text"), error_kind=msg.get("kind"))
+                        got_end = True
+            finally:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), 10)
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(err_task, 5)
+                self.proc = None
+            if not got_end and self.state not in ("idle",):
+                tail = "\n".join(self.log_tail[-6:])
+                self._set(state="error", need=None,
+                          error=f"Der Hilfsprozess wurde unerwartet beendet.\n{tail}".strip())
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("iCloud-Schlüsselabruf fehlgeschlagen: %s", e)
+            self._set(state="error", need=None, error=f"{e}")
+
+    async def _drain_stderr(self, proc: Any) -> None:
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                return
+            s = line.decode("utf-8", "replace").rstrip()
+            log.debug("[icloud-keys] %s", s)
+            self.log_tail = (self.log_tail + [s])[-40:]
+
+    def _accept_result(self, msg: dict) -> None:
+        from findmy import FindMyAccessory
+        cands = []
+        for c in msg.get("candidates") or []:
+            try:
+                owned = base64.b64decode(c.get("owned_beacon") or "")
+                align = base64.b64decode(c["alignment"]) if c.get("alignment") else None
+                acc = FindMyAccessory.from_plist(owned, align, name=c.get("name"))
+                did = accessory_id(acc)
+            except Exception as e:  # noqa: BLE001
+                self.skipped.append({"beacon_id": c.get("beacon_id"), "reason": f"nicht lesbar: {e}"})
+                continue
+            row = self.st.store.device_row(did)
+            cands.append({
+                "id": str(c.get("beacon_id")), "device_id": did, "name": c.get("name"), "emoji": c.get("emoji"),
+                "hardware": c.get("hardware"), "model": c.get("model"), "serial_number": c.get("serial_number"),
+                "paired_at": c.get("paired_at"), "has_alignment": bool(c.get("has_alignment")),
+                "already": bool(row), "existing_name": row["name"] if row else None,
+                "existing_category": row.get("category", "item") if row else None,
+                "_owned": owned, "_align": align})
+        cands.sort(key=lambda x: (x["already"], (x["name"] or "~").lower()))
+        self.skipped += msg.get("skipped") or []
+        self._set(state="ready", candidates=cands, need=None, text=None,
+                  undecryptable=int(msg.get("undecryptable") or 0), result_at=now())
+
+    async def import_selected(self, ids: list[str], names: dict[str, str] | None = None) -> dict:
+        self._expire()
+        if self.state != "ready":
+            raise ValueError("Keine abgerufenen AirTags vorhanden – bitte zuerst aus iCloud abrufen.")
+        names = names or {}
+        chosen = [c for c in self.candidates if c["id"] in set(ids)]
+        if not chosen:
+            raise ValueError("Nichts ausgewählt.")
+        added, errors = [], []
+        for c in chosen:
+            name = (names.get(c["id"]) or c["name"] or c["hardware"] or "AirTag").strip()
+            row = self.st.store.device_row(c["device_id"])
+            if row and row.get("category", "item") != "item":
+                errors.append({"id": c["id"], "name": name,
+                               "error": f"Bereits als Schlüssel des Geräts „{row['name']}“ hinterlegt."})
+                continue
+            try:
+                if self.st.args.demo:
+                    self.st.store.upsert_device(c["device_id"], name, c.get("model") or "AirTag", c.get("emoji"),
+                                                c.get("serial_number"), "airtag")
+                    res = {"id": c["device_id"], "name": name, "new": not row}
+                else:
+                    res = self.st.registry.import_plist(c["_owned"], c["_align"], name, c.get("emoji"))
+                added.append(res)
+                c["already"], c["existing_name"], c["existing_category"] = True, name, "item"
+            except Exception as e:  # noqa: BLE001
+                errors.append({"id": c["id"], "name": name, "error": f"{type(e).__name__}: {e}"})
+        self.imported += added
+        if added:
+            if not self.st.args.demo:
+                self.st.wake([a["id"] for a in added], full=True)
+            self.st.hub.publish("devices", {"devices": self.st.store.devices()})
+        self._set(state="ready")
+        return {"ok": bool(added), "added": added, "errors": errors, "status": self.status()}
+
+    async def forget_identity(self) -> dict:
+        """Gespeicherte Geräte-Identität (emulierter Mac) löschen – beim nächsten Abruf neues Gerät."""
+        if self.state in ("installing", "running", "waiting"):
+            raise ValueError("Bitte zuerst den laufenden Abruf abbrechen.")
+        import shutil
+        with contextlib.suppress(FileNotFoundError):
+            (self.home / "device-identity.json").unlink()
+        shutil.rmtree(self.home / "emulated-mac" / "machine", ignore_errors=True)
+        return self.status()
+
+    # --- Demo -----------------------------------------------------------------------
+    async def _run_demo(self) -> None:
+        """Spielt den Ablauf mit erfundenen Daten durch (zum Ausprobieren der App)."""
+        async def need(what: str, **kw: Any) -> Any:
+            self._set(state="waiting", need={"what": what, **kw}, text=None)
+            return await asyncio.wait_for(self.answers.get(), timeout=self.ANSWER_TIMEOUT)
+
+        self._set(state="running", text="Demo: Anmeldung bei Apple …")
+        self.serial = "0PENTAGXDEMO"
+        await asyncio.sleep(1.2)
+        if await need("factor", options=["a trusted device", "SMS to +49 ••• ••• ••12"]) is None:
+            return await self.cancel_soft()
+        r = await need("code")
+        if not r:
+            return await self.cancel_soft()
+        self._set(state="running", text="Demo: iCloud-Schlüsselbund wird geöffnet …")
+        await asyncio.sleep(1.2)
+        devices = [{"label": "iPhone von Demo, iPhone17,1, serial DEMO123", "name": "iPhone von Demo",
+                    "model": "iPhone17,1", "serial": "DEMO123", "date": now() - 86400 * 40},
+                   {"label": "MacBook Pro, Mac15,9, serial DEMO456", "name": "MacBook Pro",
+                    "model": "Mac15,9", "serial": "DEMO456", "date": now() - 86400 * 200}]
+        if await need("device", options=devices) is None:
+            return await self.cancel_soft()
+        p = await need("passcode", attempt=1, max=3, device=devices[0]["label"])
+        if not p:
+            return await self.cancel_soft()
+        self._set(state="running", text="Demo: AirTags werden entschlüsselt …")
+        await asyncio.sleep(1.5)
+        demo = [("Schlüssel", "🔑", "AirTag", "demo-keys"), ("Koffer", "🧳", "AirTag", None),
+                ("Geldbörse", "👛", "AirTag", None), (None, None, "AirPods Pro (2. Generation)", None)]
+        cands = []
+        for i, (name, emoji, hw, did) in enumerate(demo):
+            did = did or f"demo-icloud-{i}"
+            row = self.st.store.device_row(did)
+            cands.append({"id": f"DEMO-{i}", "device_id": did, "name": name, "emoji": emoji, "hardware": hw,
+                          "model": "AirTag", "serial_number": f"H0DEMO{i}X", "paired_at": now() - 86400 * (90 + i * 30),
+                          "has_alignment": i % 2 == 0, "already": bool(row),
+                          "existing_name": row["name"] if row else None,
+                          "existing_category": row.get("category", "item") if row else None,
+                          "_owned": b"", "_align": None})
+        self._set(state="ready", candidates=cands, need=None, text=None, result_at=now(),
+                  skipped=[{"beacon_id": "DEMO-IPHONE", "reason": "hat keinen privaten Schlüssel – eines deiner eigenen Geräte (iPhone17,1)"}])
+
+    async def cancel_soft(self) -> None:
+        self._reset()
+        self._set(state="idle")
+
+
+# ════════════════════════════════════════════════════════════════════════════
 #  Aufenthalte (Stay-Point-Erkennung mit Ausreißer-Toleranz)
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -2381,6 +3001,7 @@ class State:
     notifier: Any = None
     alerts: Any = None
     online: Any = None
+    keychain: Any = None
     poll_event: asyncio.Event = field(default_factory=asyncio.Event)
     poll_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     waiters: list = field(default_factory=list)
@@ -3298,6 +3919,30 @@ def build_app(st: State) -> web.Application:
         await st.online.disconnect()
         return web.json_response(st.online.status())
 
+    # --- AirTags aus iCloud holen (ohne Mac) ---
+    async def keychain_status(_: web.Request) -> web.Response:
+        return web.json_response(st.keychain.status())
+
+    async def keychain_start(req: web.Request) -> web.Response:
+        b = await req.json() if req.can_read_body else {}
+        return web.json_response(await st.keychain.start(b.get("apple_id"), b.get("password")))
+
+    async def keychain_answer(req: web.Request) -> web.Response:
+        b = await req.json()
+        return web.json_response(await st.keychain.answer(b.get("answer")))
+
+    async def keychain_cancel(_: web.Request) -> web.Response:
+        return web.json_response(await st.keychain.cancel())
+
+    async def keychain_import(req: web.Request) -> web.Response:
+        b = await req.json()
+        ids = [str(x) for x in (b.get("ids") or [])]
+        names = {str(k): str(v) for k, v in (b.get("names") or {}).items() if v}
+        return web.json_response(await st.keychain.import_selected(ids, names))
+
+    async def keychain_forget(_: web.Request) -> web.Response:
+        return web.json_response(await st.keychain.forget_identity())
+
     async def new_since(req: web.Request) -> web.Response:
         """Neue Berichte je Objekt seit Zeitpunkt X (nach Eingang beim Server)."""
         since = _f(req.query.get("since")) or (now() - 86400)
@@ -3484,6 +4129,12 @@ def build_app(st: State) -> web.Application:
     r.add_post("/api/icloud/2fa/sms", icloud_sms)
     r.add_post("/api/icloud/2fa/submit", icloud_code)
     r.add_post("/api/icloud/disconnect", icloud_disconnect)
+    r.add_get("/api/icloud-keys", keychain_status)
+    r.add_post("/api/icloud-keys/start", keychain_start)
+    r.add_post("/api/icloud-keys/answer", keychain_answer)
+    r.add_post("/api/icloud-keys/cancel", keychain_cancel)
+    r.add_post("/api/icloud-keys/import", keychain_import)
+    r.add_post("/api/icloud-keys/forget", keychain_forget)
     r.add_get("/api/devices/{id}/keys", device_export_keys)
     r.add_get("/api/reports", all_reports)
     r.add_post("/api/import", import_keys)
@@ -3770,6 +4421,7 @@ async def amain(args: argparse.Namespace) -> None:
     st.registry = Registry(st)
     st.notifier = Notifier(st)
     st.online = OnlineDevices(st)
+    st.keychain = KeychainImport(st)
     st.alerts = Alerts(st)
 
     tasks: list[asyncio.Task] = []
@@ -3782,7 +4434,7 @@ async def amain(args: argparse.Namespace) -> None:
         if args.import_path:
             p = Path(args.import_path).expanduser()
             for f in ([p] if p.is_file() else sorted(p.glob("*"))):
-                if f.suffix.lower() in (".json", ".plist"):
+                if f.suffix.lower() in (".json", ".plist", ".zip"):
                     try:
                         for a in st.registry.import_bytes(f.read_bytes(), f.name):
                             log.info("Importiert: %s (%s)", a["name"], a["id"])
@@ -3836,6 +4488,8 @@ async def amain(args: argparse.Namespace) -> None:
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    with contextlib.suppress(Exception):
+        await st.keychain.cancel()
     if not args.demo:
         st.registry.save_changed()
         st.apple.save()

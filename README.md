@@ -4,10 +4,10 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 
 | Teil | Was | Version |
 |---|---|---|
-| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. | 1.6.0 |
-| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. | 1.6.0 |
+| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. | 1.7.0 |
+| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. | 1.7.0 |
 
-> Das Projekt extrahiert keine Schlüssel. Du importierst deine vorhandenen JSON- oder plist-Schlüsseldateien.
+> **Neu in 1.7:** AirTags lassen sich **ohne Mac** direkt aus deinem iCloud-Schlüsselbund holen und mit einem Tipp importieren (nach dem Vorbild von [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer)). Schlüsseldateien (JSON, plist, OpenTagViewer-ZIP) gehen weiterhin.
 > Es nutzt inoffizielle Apple-Schnittstellen, die sich jederzeit ändern können. Verwende es nur für deine eigenen Geräte.
 
 ---
@@ -18,6 +18,7 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 - [Server](#server)
 - [iOS-App installieren](#ios-app-installieren)
 - [Funktionen](#funktionen)
+- [AirTags aus iCloud holen (ohne Mac)](#airtags-aus-icloud-holen-ohne-mac)
 - [Firewall / Netzwerk](#firewall--netzwerk)
 - [API](#api)
 - [Aufbau des Repos](#aufbau-des-repos)
@@ -36,7 +37,7 @@ python3 findmy_ultra.py          # installiert beim ersten Start alles selbst in
 2. Die App installierst du über **Actions → „iOS IPA“ → Artefakt** und sideloadest sie.
 3. In der App gibst du die Server-Adresse ein und meldest dich an.
 4. Unter **Ich → Apple-Account** meldest du dich mit deiner Apple-ID an, inklusive 2FA.
-5. Unter **Objekte → +** importierst du die AirTag-Schlüssel (`.json` / `.plist`).
+5. Unter **Objekte → + → „AirTags aus iCloud holen“** liest der Server deine AirTags direkt aus iCloud, du wählst aus und sie sind sofort da. Alternativ importierst du Schlüsseldateien (`.json` / `.plist` / OpenTagViewer-`.zip`).
 6. Optional: Unter **Geräte → „Online-Ortung verbinden“** verbindest du iCloud einmalig mit 2FA.
 
 ---
@@ -157,6 +158,30 @@ Unter der Server-Adresse findest du Karte, Verlauf mit Zeitleiste, Apple-Login, 
 
 ---
 
+## AirTags aus iCloud holen (ohne Mac)
+
+Seit macOS 15 lassen sich AirTag-Schlüssel nicht mehr einfach am Mac auslesen. Wie [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer) (Exporter 1.5 / App 1.2) liest der Server sie deshalb **direkt aus deinem iCloud-Konto**. Du brauchst keinen Mac.
+
+**So geht's in der App:** Objekte → **+** → „AirTags aus iCloud holen (ohne Mac)“ (oder Ich → Apple & Objekte).
+
+1. **Apple-ID und Passwort** des Kontos, in dem die AirTags registriert sind. Ist der Server schon mit derselben Apple-ID angemeldet, darf das Passwort leer bleiben.
+2. **2FA-Code** bestätigen (vertrauenswürdiges Gerät oder SMS).
+3. **Gerät wählen** und dessen **Bildschirm-Code** eingeben (iPhone-/iPad-PIN oder Mac-Anmeldepasswort, *nicht* das Apple-ID-Passwort). Damit wird der iCloud-Schlüsselbund entsperrt.
+4. Die gefundenen AirTags (mit Name, Emoji, Seriennummer, Kopplungsdatum) **auswählen → importieren**. Sie erscheinen sofort in der App, der erste 7-Tage-Scan startet automatisch.
+
+**Wie es funktioniert:** Der Server meldet sich als emulierter Mac an (Apples CoreADI unter Unicorn, „machoadi“), entsperrt den Schlüsselbund per Escrow-Recovery und entschlüsselt die „BeaconStore“-Einträge aus CloudKit. Dafür braucht es eine spezielle FindMy.py-Variante. Damit die normale Ortung unberührt bleibt, installiert der Server diese **beim ersten Abruf einmalig in eine eigene Umgebung** (`server/data/icloud-keys/`, ca. 50 MB) und startet sie als Hilfsprozess.
+
+Gut zu wissen:
+
+- **Nur lesend.** Im Konto wird nichts geändert und kein Gerät dem Schlüsselbund hinzugefügt.
+- In deiner Apple-Geräteliste erscheint ein **„MacBook Pro“ mit Seriennummer `0PENTAGX…`**. Das ist der Server. Er merkt sich diese Identität (`data/icloud-keys/device-identity.json`), damit nicht bei jedem Abruf ein neues Gerät entsteht.
+- Passwort und Gerätecode werden nur weitergereicht und **nie gespeichert**. Die entschlüsselten Schlüssel liegen bis zum Import nur im Arbeitsspeicher (max. 30 Minuten).
+- Fehlversuche sind begrenzt (Apple-ID 3×, Gerätecode 3×). Nichts wird automatisch wiederholt.
+- **Geteilte AirTags** enthalten keine Schlüssel. Nur eigene lassen sich übernehmen.
+- Die Python-Umgebung braucht `venv` (Debian/Ubuntu: `sudo apt install python3-venv`).
+
+---
+
 ## Firewall / Netzwerk
 
 Der Server braucht fast nur **ausgehendes HTTPS (TCP 443)**.
@@ -170,6 +195,9 @@ Der Server braucht fast nur **ausgehendes HTTPS (TCP 443)**.
 | ausgehend | `api.day.app` oder eigener Bark-Server | 443 | Push-Benachrichtigungen |
 | ausgehend | `nominatim.openstreetmap.org` | 443 | Adressen in Mitteilungen (optional) |
 | ausgehend | `pypi.org`, `files.pythonhosted.org` | 443 | Installation und Updates der Pakete |
+| ausgehend | `github.com`, `codeload.github.com`, `raw.githubusercontent.com` | 443 | einmalig: Bausteine für „AirTags aus iCloud holen“ |
+| ausgehend | `secure-appldnld.apple.com` | 443 | einmalig: Apples CoreADI (3,5 MB) für die Mac-Emulation |
+| ausgehend | `gsa.apple.com`, `*.icloud.com` (u. a. `p*-escrowproxy.icloud.com`, CloudKit) | 443 | „AirTags aus iCloud holen“ |
 | ausgehend | DNS 53, NTP 123 | UDP | Namensauflösung, genaue Uhrzeit für 2FA |
 
 Am einfachsten erlaubst du **17.0.0.0/8 ausgehend auf 443**, das ist der IP-Bereich von Apple. Nimm `*.icloud.com` außerdem von einer **TLS-Inspektion** aus, sonst schlägt die Zertifikatsprüfung fehl. Fehlt IPv6, fällt der Server automatisch auf IPv4 zurück.
@@ -189,6 +217,7 @@ Alle Aufrufe brauchen `Authorization: Bearer <token>` (aus `POST /api/auth/login
 | Apple-Geräte | `GET/POST /api/apple-devices` · `POST /api/apple-devices/refresh` · `PATCH/DELETE /api/apple-devices/{id}` · `POST …/{id}/offline?role=main\|left\|right\|case` · `DELETE …/{id}/offline/{role}` · `POST …/{id}/sound` · `…/message` · `…/lost` · `GET …/{id}/raw` |
 | Aufzeichnungen | `GET/POST /api/apple-devices/{id}/sessions` · `GET /api/sessions/{sid}/points` · `POST /api/sessions/{sid}/stop` · `PATCH/DELETE /api/sessions/{sid}` |
 | iCloud | `POST /api/icloud/connect` · `/2fa/sms` · `/2fa/submit` · `/disconnect` |
+| AirTags aus iCloud | `GET /api/icloud-keys` · `POST /api/icloud-keys/start` (`apple_id`, `password`) · `/answer` (`answer`) · `/import` (`ids`, `names`) · `/cancel` · `/forget` |
 | Export | `GET /export.gpx` · `/export.csv` · `/export.json` (`?since=&until=&device=`) |
 
 Geräte-IDs von Apple enthalten `/`, `+` und `=`. Kodiere sie im Pfad (z. B. `%2F`).
@@ -220,4 +249,8 @@ ios/
 | Online-Ortung: Zertifikatsfehler | TLS-Inspektion der Firewall für `*.icloud.com` abschalten. |
 | Online-Ortung: Sitzung abgelaufen | Geräte → „Online-Ortung verbinden“ und den Code erneut bestätigen. |
 | Import zeigt „bereits als Objekt importiert“ | Dieselbe Schlüsseldatei kann nicht gleichzeitig Objekt und Gerät sein. Entferne zuerst das Objekt. |
+| iCloud-Abruf: „Apple lehnt die Anmeldung ab (HTTP 503)“ | Liegt an Apple, nicht an deinen Daten. Später erneut versuchen. |
+| iCloud-Abruf: „venv konnte nicht angelegt werden“ | `sudo apt install python3-venv` und erneut starten. |
+| iCloud-Abruf: Installation fehlgeschlagen | Firewall: `github.com`, `codeload.github.com`, `raw.githubusercontent.com`, `pypi.org`, `files.pythonhosted.org` freigeben. |
+| iCloud-Abruf: Gerätecode nicht akzeptiert | Apple meldet das manchmal auch bei richtigem Code. Denselben Code ruhig noch einmal versuchen. |
 | Zugangsdaten vergessen | `server/data/credentials.json` löschen und den Server neu starten. |
