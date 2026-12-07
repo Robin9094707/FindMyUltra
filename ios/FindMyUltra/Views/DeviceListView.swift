@@ -4,6 +4,7 @@ struct DeviceListView: View {
     @Environment(AppModel.self) private var model
     @State private var importing = false
     @State private var importMessage: String?
+    @State private var fromICloud = false
 
     var body: some View {
         List {
@@ -46,9 +47,15 @@ struct DeviceListView: View {
                 ContentUnavailableView {
                     Label("Keine Objekte", systemImage: "airtag")
                 } description: {
-                    Text("Importiere die JSON- oder plist-Schlüssel deiner AirTags oder verbinde Google bzw. Samsung unter „Ich → Netzwerke“.")
+                    Text("Hol deine AirTags direkt aus iCloud – ganz ohne Mac –, importiere Schlüsseldateien (JSON, plist, OpenTagViewer-ZIP) oder verbinde Google bzw. Samsung unter „Ich → Netzwerke“.")
                 } actions: {
-                    Button("Schlüssel importieren") { importing = true }.buttonStyle(.glassProminent)
+                    Button {
+                        fromICloud = true
+                    } label: {
+                        Label("Aus iCloud holen", systemImage: "key.icloud.fill")
+                    }
+                    .buttonStyle(.glassProminent)
+                    Button("Schlüsseldatei importieren") { importing = true }.buttonStyle(.glass)
                     Button("Netzwerke verbinden") { model.section = .me; model.sheetPath = [] }.buttonStyle(.glass)
                 }
                 .listRowBackground(Color.clear)
@@ -73,14 +80,23 @@ struct DeviceListView: View {
             HStack {
                 Text("Objekte").font(.largeTitle.bold())
                 Spacer()
-                Button {
-                    Haptics.light()
-                    importing = true
+                Menu {
+                    Button {
+                        fromICloud = true
+                    } label: {
+                        Label("AirTags aus iCloud holen (ohne Mac)", systemImage: "key.icloud")
+                    }
+                    Button {
+                        importing = true
+                    } label: {
+                        Label("Schlüsseldatei importieren", systemImage: "doc.badge.plus")
+                    }
                 } label: {
                     Image(systemName: "plus").font(.title3.weight(.semibold)).frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)
+                .simultaneousGesture(TapGesture().onEnded { Haptics.light() })
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -91,6 +107,12 @@ struct DeviceListView: View {
                 Task { importMessage = await KeyImporter.importFiles(urls, model: model) }
             } onCancel: { importing = false }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $fromICloud) {
+            NavigationStack {
+                ICloudKeysView(showsDone: true)
+            }
+            .presentationDragIndicator(.visible)
         }
     }
 }

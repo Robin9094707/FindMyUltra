@@ -114,7 +114,27 @@ struct AppleStatus: Codable, Hashable {
     var firstName: String?
     var lastName: String?
     var methods: [TwoFAMethod]?
+    /// 1.7.3: macOS-Komponente für die Apple-Anmeldung (tolerant, darf fehlen)
+    var runtime: AppleRuntimeStatus?
     var isLoggedIn: Bool { state == "logged_in" }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = (try? c.decode(String.self, forKey: .state)) ?? "logged_out"
+        error = (try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil
+        accountName = (try? c.decodeIfPresent(String.self, forKey: .accountName)) ?? nil
+        firstName = (try? c.decodeIfPresent(String.self, forKey: .firstName)) ?? nil
+        lastName = (try? c.decodeIfPresent(String.self, forKey: .lastName)) ?? nil
+        methods = (try? c.decodeIfPresent([TwoFAMethod].self, forKey: .methods)) ?? nil
+        runtime = (try? c.decodeIfPresent(AppleRuntimeStatus.self, forKey: .runtime)) ?? nil
+    }
+}
+
+struct AppleRuntimeStatus: Codable, Hashable {
+    var state: String?
+    var message: String?
+    var progress: Double?
+    var isReady: Bool { state == "ready" }
 }
 
 struct ServerStatus: Codable, Hashable {
@@ -838,4 +858,101 @@ func formatDistance(_ m: Double) -> String {
 func distance(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
     CLLocation(latitude: a.latitude, longitude: a.longitude)
         .distance(from: CLLocation(latitude: b.latitude, longitude: b.longitude))
+}
+
+// MARK: - AirTags aus iCloud holen (ohne Mac)
+
+/// Auswahl-Option: entweder nur Text (2FA-Methode) oder ein Gerät (Name, Modell, Seriennummer, Datum).
+struct KeychainOption: Codable, Hashable {
+    var label: String
+    var name: String?
+    var model: String?
+    var serial: String?
+    var date: Double?
+
+    private enum K: String, CodingKey { case label, name, model, serial, date }
+
+    init(from decoder: Decoder) throws {
+        if let s = try? decoder.singleValueContainer().decode(String.self) {
+            label = s
+            return
+        }
+        let c = try decoder.container(keyedBy: K.self)
+        name = try? c.decodeIfPresent(String.self, forKey: .name)
+        model = try? c.decodeIfPresent(String.self, forKey: .model)
+        serial = try? c.decodeIfPresent(String.self, forKey: .serial)
+        date = try? c.decodeIfPresent(Double.self, forKey: .date)
+        label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? name ?? serial ?? "Gerät"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode(label, forKey: .label)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(serial, forKey: .serial)
+        try c.encodeIfPresent(date, forKey: .date)
+    }
+}
+
+struct KeychainNeed: Codable, Hashable {
+    var what: String
+    var options: [KeychainOption]?
+    var error: String?
+    var attempt: Int?
+    var max: Int?
+    var device: String?
+}
+
+struct KeychainCandidate: Codable, Hashable, Identifiable {
+    var id: String
+    var deviceId: String?
+    var name: String?
+    var emoji: String?
+    var hardware: String?
+    var model: String?
+    var serialNumber: String?
+    var pairedAt: Double?
+    var hasAlignment: Bool?
+    var already: Bool?
+    var existingName: String?
+    var existingCategory: String?
+
+    var title: String { name ?? hardware ?? "Ohne Namen" }
+    var isImported: Bool { already ?? false }
+    var isAirPods: Bool { (hardware ?? model ?? "").localizedCaseInsensitiveContains("airpods") }
+}
+
+struct KeychainSkipped: Codable, Hashable {
+    var beaconId: String?
+    var reason: String?
+}
+
+struct KeychainStatus: Codable {
+    var state: String
+    var text: String?
+    var error: String?
+    var errorKind: String?
+    var need: KeychainNeed?
+    var serial: String?
+    var installed: Bool?
+    var demo: Bool?
+    var savedAppleId: String?
+    var savedPassword: Bool?
+    var candidates: [KeychainCandidate]?
+    var skipped: [KeychainSkipped]?
+    var undecryptable: Int?
+    var imported: [ImportResult.Added]?
+    var expiresAt: Double?
+
+    var isBusy: Bool { ["installing", "running"].contains(state) }
+    var isActive: Bool { ["installing", "running", "waiting"].contains(state) }
+}
+
+struct KeychainImportResult: Codable {
+    struct Failed: Codable, Hashable { var id: String?; var name: String?; var error: String }
+    var ok: Bool
+    var added: [ImportResult.Added]?
+    var errors: [Failed]?
+    var status: KeychainStatus?
 }

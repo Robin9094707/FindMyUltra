@@ -17,6 +17,11 @@ struct SettingsView: View {
         Form {
             serverSection
             Section {
+                NavigationLink { ChatGPTConnectorView() } label: {
+                    Label("ChatGPT verbinden", systemImage: "link")
+                }
+            }
+            Section {
                 ForEach(TrackerNetwork.allCases) { n in
                     NavigationLink {
                         switch n {
@@ -45,10 +50,15 @@ struct SettingsView: View {
                             .lineLimit(1)
                     }
                 }
+                NavigationLink {
+                    ICloudKeysView()
+                } label: {
+                    Label("AirTags aus iCloud holen (ohne Mac)", systemImage: "key.icloud")
+                }
                 Button {
                     importing = true
                 } label: {
-                    Label("Schlüssel importieren (.json / .plist)", systemImage: "square.and.arrow.down.on.square")
+                    Label("Schlüssel importieren (.json / .plist / .zip)", systemImage: "square.and.arrow.down.on.square")
                 }
                 Button {
                     Task { await importFromClipboard() }
@@ -59,7 +69,7 @@ struct SettingsView: View {
             } header: {
                 Text("Apple & Objekte")
             } footer: {
-                Text("Importiere die exportierten AirTag-Schlüssel (FindMy.py-/export-findmy-JSON oder entschlüsselte .plist). Mehrere Dateien gleichzeitig möglich.")
+                Text("Am einfachsten: „AirTags aus iCloud holen“ – der Server liest die Schlüssel direkt aus deinem iCloud-Schlüsselbund. Alternativ Dateien importieren (FindMy.py-JSON, entschlüsselte .plist oder OpenTagViewer-ZIP ohne Passwort). Mehrere Dateien gleichzeitig möglich.")
             }
 
             if draft != nil {
