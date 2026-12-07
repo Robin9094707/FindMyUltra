@@ -92,6 +92,7 @@ Navigation im Sheet: `model.sheetPath: [DeviceRoute]` mit den Flags `apple` und 
 - **Aufbewahrung:** `Store.purge` schützt Zeiträume von Aufzeichnungen, damit Punkte darin nicht gelöscht werden.
 
 - **iCloud-Schlüsselabruf braucht einen FindMy.py-Fork** (parawanderer, mit `findmy.keychain`/`findmy.cloudkit`) und `machoadi`. Nie in die Haupt-Umgebung installieren, sonst ändert sich die normale Ortung. Er läuft in `data/icloud-keys/venv` als Hilfsprozess (JSON-Zeilen über stdin/stdout). Zum Aktualisieren die Pins `KEYCHAIN_PIP`/`KEYCHAIN_OTV_COMMIT` mit OpenTagViewers `python/pyproject.toml` abgleichen; geänderte Pins lösen automatisch eine Neuinstallation aus. Im Sitzungs-Proxy sind GitHub-Archive (403) gesperrt, lokal mit geklonten Repos testen. Aus Rechenzentrums-IPs antwortet Apple oft mit 503.
+- **FindMy.py-Fork nie per pip aus dem GitHub-Archiv installieren:** Seine pyproject nennt nur `packages = ["findmy"]`; die Unterpakete kommen nur aus einem git-Klon (setuptools-scm) mit. Aus dem Archiv fehlte `findmy/util` → „cannot import name 'util'“. `KeychainImport._install_findmy` entpackt das Archiv deshalb selbst in die site-packages und prüft den Import.
 
 ## Fachliche Hinweise
 
