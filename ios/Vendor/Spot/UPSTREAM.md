@@ -35,3 +35,13 @@ GoogleFindMyTools [PR #114](https://github.com/leonboe1/GoogleFindMyTools/pull/1
 Änderungen: eigener Preferences-Suite-Name `de.findmyultra.spot`; neue öffentliche Funktion
 `GoogleTrackerStore.exportSecrets()` zum Übergeben des Zugangs an den eigenen FindMy-Ultra-Server.
 Lizenz unverändert GPL-3.0-only (siehe `LICENSE`, `Licenses/`).
+
+## FindMy Ultra 1.10 (2026-12-07): Ortungsanfrage wie die Find-Hub-Web-App
+
+Seit ca. 2026-12-01 12:20 UTC liefert Google Netzwerk-Standorte nur noch an Anfragende vom Typ
+`ANDROID_DEVICE` ([GoogleFindMyTools #127](https://github.com/leonboe1/GoogleFindMyTools/issues/127),
+Lösung in [PR #128](https://github.com/leonboe1/GoogleFindMyTools/pull/128), Commit `d57790f`).
+`LocationRequest.swift` setzt deshalb `requestMetadata.type = .androidDevice` und sendet `locateTracker`
+leer (ohne `lastHighTrafficEnablingTime`/`contributorType`). `scope.type` bleibt `.spotDevice`.
+Sound-Anfragen (`NbeExecuteAction.create`) sind unverändert. Der Server-Fallback (`GOOGLE_BRIDGE_SOURCE`)
+baut die Anfrage identisch.

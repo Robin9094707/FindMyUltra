@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.9.1"
+VERSION = "1.10.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -6608,9 +6608,25 @@ class GoogleResponseWindow:
                 self.condition.wait(finish - now)
 
 
+def create_location_request(canonic_device_id, fcm_registration_id, request_uuid):
+    """Locate request shaped like the Find Hub web app (batchexecute rpcid SWJ22b).
+
+    Since ~2026-12-01 12:20 UTC Google serves crowdsourced (FMDN network) reports only
+    to requesters whose requestMetadata.type is ANDROID_DEVICE; a SPOT_DEVICE requester
+    gets just the tracker's own stale LAST_KNOWN report. locateTracker is sent present
+    but empty, scope.type stays SPOT_DEVICE (the tracker). Backport of
+    leonboe1/GoogleFindMyTools PR #128 (issue #127).
+    """
+    from NovaApi.ExecuteAction.nbe_execute_action import create_action_request, serialize_action_request
+    from ProtoDecoders import DeviceUpdate_pb2
+    action_request = create_action_request(canonic_device_id, fcm_registration_id, request_uuid=request_uuid)
+    action_request.requestMetadata.type = DeviceUpdate_pb2.DeviceType.ANDROID_DEVICE
+    action_request.action.locateTracker.SetInParent()
+    return serialize_action_request(action_request)
+
+
 def locate(payload):
     from Auth.fcm_receiver import FcmReceiver
-    from NovaApi.ExecuteAction.LocateTracker.location_request import create_location_request
     from NovaApi.nova_request import nova_request
     from NovaApi.scopes import NOVA_ACTION_API_SCOPE
     from NovaApi.util import generate_random_uuid
@@ -6985,6 +7001,144 @@ async def demo_scheduler(st: State) -> None:
         st.poll_event.clear()
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(st.poll_event.wait(), timeout=st.store.settings()["poll_interval"])
+
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Web-Karte ohne API-Schlüssel: Kachel- und Leaflet-Proxy mit Zwischenspeicher
+# ════════════════════════════════════════════════════════════════════════════
+
+# Frei nutzbare Kachelquellen ohne Schlüssel. Der Server holt sie einmal und hält sie im Datenordner
+# vor (schont die Anbieter, funktioniert hinter strengen Firewalls, Browser braucht nur den Server).
+MAP_TILE_SOURCES: dict[str, dict] = {
+    "osm": {"urls": ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"], "max": 19, "ext": "png"},
+    "sat": {"urls": ["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"],
+            "max": 19, "ext": "jpg"},
+    "topo": {"urls": ["https://a.tile.opentopomap.org/{z}/{x}/{y}.png", "https://b.tile.opentopomap.org/{z}/{x}/{y}.png",
+                      "https://c.tile.opentopomap.org/{z}/{x}/{y}.png"], "max": 17, "ext": "png"},
+}
+MAP_TILE_MAX_AGE = 30 * 86400
+MAP_TILE_CACHE_MB = 800
+LEAFLET_VERSION = "1.9.4"
+LEAFLET_FILES = {"leaflet.js": "application/javascript", "leaflet.css": "text/css",
+                 "images/layers.png": "image/png", "images/layers-2x.png": "image/png",
+                 "images/marker-icon.png": "image/png", "images/marker-icon-2x.png": "image/png",
+                 "images/marker-shadow.png": "image/png"}
+LEAFLET_MIRRORS = [f"https://unpkg.com/leaflet@{LEAFLET_VERSION}/dist/{{f}}",
+                   f"https://cdn.jsdelivr.net/npm/leaflet@{LEAFLET_VERSION}/dist/{{f}}",
+                   f"https://cdnjs.cloudflare.com/ajax/libs/leaflet/{LEAFLET_VERSION}/{{f}}"]
+
+
+class MapTiles:
+    def __init__(self) -> None:
+        self.dir = DATA_DIR / "tiles"
+        self.vendor = DATA_DIR / "web" / f"leaflet-{LEAFLET_VERSION}"
+        self.http: ClientSession | None = None
+        self.inflight: dict[str, asyncio.Future] = {}
+        self.sem = asyncio.Semaphore(6)
+        self.writes = 0
+        self.failed_until: dict[str, float] = {}
+
+    async def session(self) -> ClientSession:
+        if self.http is None or self.http.closed:
+            # eindeutiger User-Agent ist Pflicht laut OSM-Kachelrichtlinie
+            self.http = ClientSession(timeout=ClientTimeout(total=20), trust_env=True,
+                                      headers={"User-Agent": f"FindMyUltra/{VERSION} (selbst gehosteter Tracker-Server)"})
+        return self.http
+
+    async def _download(self, urls: list[str], referer: str | None = None) -> bytes:
+        last: Exception | None = None
+        s = await self.session()
+        for u in urls:
+            try:
+                async with self.sem, s.get(u, headers={"Referer": referer} if referer else None) as r:
+                    if r.status != 200:
+                        raise RuntimeError(f"HTTP {r.status}")
+                    return await r.read()
+            except Exception as e:  # noqa: BLE001
+                last = e
+        raise RuntimeError(str(last) if last else "kein Anbieter erreichbar")
+
+    async def _once(self, key: str, make: Any) -> bytes:
+        fut = self.inflight.get(key)
+        if fut:
+            return await asyncio.shield(fut)
+        fut = asyncio.get_running_loop().create_future()
+        self.inflight[key] = fut
+        try:
+            data = await make()
+            fut.set_result(data)
+            return data
+        except Exception as e:  # noqa: BLE001
+            fut.set_exception(e)
+            fut.exception()  # als abgerufen markieren
+            raise
+        finally:
+            self.inflight.pop(key, None)
+
+    async def tile(self, style: str, z: int, x: int, y: int) -> tuple[bytes, str]:
+        src = MAP_TILE_SOURCES[style]
+        if not (0 <= z <= src["max"] and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+            raise ValueError("Kachel außerhalb des Bereichs")
+        mime = "image/png" if src["ext"] == "png" else "image/jpeg"
+        p = self.dir / style / str(z) / str(x) / f"{y}.{src['ext']}"
+        fresh = p.exists() and now() - p.stat().st_mtime < MAP_TILE_MAX_AGE
+        if fresh:
+            return p.read_bytes(), mime
+        if self.failed_until.get(style, 0) > now() and p.exists():
+            return p.read_bytes(), mime
+        urls = list(src["urls"])
+        random.shuffle(urls)
+        try:
+            data = await self._once(f"{style}/{z}/{x}/{y}", lambda: self._download(
+                [u.format(z=z, x=x, y=y) for u in urls]))
+        except Exception:
+            self.failed_until[style] = now() + 30
+            if p.exists():  # veraltete Kachel ist besser als keine
+                return p.read_bytes(), mime
+            raise
+        with contextlib.suppress(OSError):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(p)
+            self.writes += 1
+            if self.writes % 500 == 0:
+                asyncio.get_running_loop().run_in_executor(None, self.prune)
+        return data, mime
+
+    def prune(self) -> None:
+        """Hält den Kachelspeicher unter MAP_TILE_CACHE_MB (älteste zuerst)."""
+        files = []
+        total = 0
+        for f in self.dir.rglob("*"):
+            if f.is_file():
+                s = f.stat()
+                files.append((s.st_mtime, s.st_size, f))
+                total += s.st_size
+        limit = MAP_TILE_CACHE_MB * 1024 ** 2
+        files.sort()
+        for _, size, f in files:
+            if total <= limit * 0.8:
+                break
+            with contextlib.suppress(OSError):
+                f.unlink()
+                total -= size
+
+    async def leaflet(self, name: str) -> tuple[bytes, str]:
+        if name not in LEAFLET_FILES:
+            raise KeyError(name)
+        p = self.vendor / name
+        if p.exists():
+            return p.read_bytes(), LEAFLET_FILES[name]
+        data = await self._once("leaflet/" + name, lambda: self._download([m.format(f=name) for m in LEAFLET_MIRRORS]))
+        with contextlib.suppress(OSError):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        return data, LEAFLET_FILES[name]
+
+    async def close(self) -> None:
+        if self.http and not self.http.closed:
+            await self.http.close()
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -7616,7 +7770,8 @@ def build_app(st: State) -> web.Application:
         if req.method == "OPTIONS":
             return web.Response(status=204)
         path = req.path
-        if path in PUBLIC or not (path.startswith("/api/") or path.startswith("/export")):
+        if path in PUBLIC or not (path.startswith("/api/") or path.startswith("/export")
+                                  or path.startswith("/tiles/")):
             return await handler(req)
         tok = token_from(req)
         sess = st.store.check_session(tok) if tok else None
@@ -7672,6 +7827,39 @@ def build_app(st: State) -> web.Application:
     # --- Web --------------------------------------------------------------------
     async def index(_: web.Request) -> web.Response:
         return web.Response(text=WEB_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+    tiles = MapTiles()
+
+    async def _tiles_close(_: web.Application) -> None:
+        await tiles.close()
+    app.on_cleanup.append(_tiles_close)
+
+    async def map_tile(req: web.Request) -> web.Response:
+        m = req.match_info
+        try:
+            data, mime = await tiles.tile(m["style"], int(m["z"]), int(m["x"]), int(m["y"]))
+        except ValueError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.debug("Kachel %s nicht ladbar: %s", req.path, e)
+            return web.Response(status=502, text=f"Kachel nicht ladbar: {e}")
+        return web.Response(body=data, content_type=mime,
+                            headers={"Cache-Control": "private, max-age=604800"})
+
+    async def leaflet_file(req: web.Request) -> web.Response:
+        try:
+            data, mime = await tiles.leaflet(req.match_info["name"])
+        except KeyError:
+            raise web.HTTPNotFound()
+        except Exception as e:  # noqa: BLE001
+            return web.Response(status=502, text=f"Leaflet nicht ladbar: {e}")
+        return web.Response(body=data, content_type=mime, headers={"Cache-Control": "public, max-age=2592000"})
+
+    async def geocode(req: web.Request) -> web.Response:
+        lat, lon = _f(req.query.get("lat")), _f(req.query.get("lon"))
+        if lat is None or lon is None or not st.notifier or st.args.demo:
+            return web.json_response({"address": None})
+        return web.json_response({"address": await st.notifier.address(lat, lon)})
 
     async def manifest(_: web.Request) -> web.Response:
         return web.json_response({"name": APP_NAME, "short_name": "FindMy Ultra", "start_url": "/",
@@ -8289,6 +8477,16 @@ def build_app(st: State) -> web.Application:
         st.hub.publish("apple_devices", {"changed": True})
         return web.json_response({"ok": True})
 
+    async def apple_history(req: web.Request) -> web.Response:
+        """Gesamter Verlauf eines Apple-Geräts (online + Wo-ist-Netz) inkl. Aufenthalte – für die Web-App."""
+        aid = req.match_info["id"]
+        if not st.store.apple_row(aid):
+            return jerr(404, "Unbekanntes Gerät")
+        se = {"apple_id": aid, "source": "both", "start_ts": _f(req.query.get("since")) or 0,
+              "effective_end": _f(req.query.get("until"))}
+        pts = session_points(st, se)
+        return web.json_response({"points": pts, **compute_stays(pts, dict(st.store.settings().get("stays", {})))})
+
     async def session_points_route(req: web.Request) -> web.Response:
         se = st.store.recording(int(req.match_info["sid"]))
         if not se:
@@ -8626,6 +8824,9 @@ def build_app(st: State) -> web.Application:
     r.add_get("/auth/app", index)
     r.add_get("/manifest.webmanifest", manifest)
     r.add_get("/icon.svg", icon)
+    r.add_get(r"/tiles/{style:osm|sat|topo}/{z:\d+}/{x:\d+}/{y:\d+}.{ext:png|jpg}", map_tile)
+    r.add_get("/vendor/leaflet/{name:.+}", leaflet_file)
+    r.add_get("/api/geocode", geocode)
     r.add_get("/api/health", health)
     r.add_post("/api/auth/login", login)
     r.add_post("/api/auth/logout", logout)
@@ -8673,6 +8874,7 @@ def build_app(st: State) -> web.Application:
     r.add_get("/api/apple-devices/{id:.+}/raw", apple_raw)
     r.add_post("/api/apple-devices/{id:.+}/message", apple_message)
     r.add_post("/api/apple-devices/{id:.+}/lost", apple_lost)
+    r.add_get("/api/apple-devices/{id:.+}/history", apple_history)
     r.add_get("/api/apple-devices/{id:.+}/sessions", sessions_list)
     r.add_post("/api/apple-devices/{id:.+}/sessions", session_start)
     r.add_get("/api/sessions/{sid:\\d+}/points", session_points_route)
@@ -8728,67 +8930,138 @@ WEB_HTML = r"""<!doctype html>
 <title>FindMy Ultra</title>
 <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg">
 <meta name="theme-color" content="#000000"><meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// Leaflet kommt vom eigenen Server (zwischengespeichert), nur notfalls direkt vom CDN – kein API-Schlüssel nötig.
+window.leafletReady=new Promise(r=>{window._lres=r});
+function _lcdn(kind){const cdn='https://unpkg.com/leaflet@1.9.4/dist/';
+  if(kind==='css'){const l=document.createElement('link');l.rel='stylesheet';l.href=cdn+'leaflet.css';document.head.appendChild(l);return}
+  const s=document.createElement('script');s.src=cdn+'leaflet.js';s.onload=()=>_lres();s.onerror=()=>_lres();document.head.appendChild(s)}
+</script>
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css" onerror="_lcdn('css')">
+<script src="/vendor/leaflet/leaflet.js" onload="_lres()" onerror="_lcdn('js')"></script>
 <style>
-:root{--bg:#0b0b0f;--glass:rgba(28,28,34,.62);--stroke:rgba(255,255,255,.12);--fg:#f5f5f7;--mute:#9a9aa3;--acc:#0A84FF;--red:#FF453A;--green:#30D158;--orange:#FF9F0A}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
-#map{position:fixed;inset:0;z-index:0}
-.glass{background:var(--glass);backdrop-filter:blur(28px) saturate(180%);-webkit-backdrop-filter:blur(28px) saturate(180%);border:1px solid var(--stroke);box-shadow:0 10px 40px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.08)}
-button,.btn{font:inherit;color:var(--fg);background:rgba(255,255,255,.08);border:1px solid var(--stroke);border-radius:999px;padding:8px 14px;cursor:pointer;transition:.15s}
-button:hover{background:rgba(255,255,255,.16)}button.pri{background:var(--acc);border-color:transparent;font-weight:600}button.danger{background:rgba(255,69,58,.2);color:#ff6961}
+:root{--bg:#0b0b0f;--glass:rgba(24,24,30,.66);--glass2:rgba(255,255,255,.06);--stroke:rgba(255,255,255,.12);--fg:#f5f5f7;--mute:#9a9aa3;--acc:#0A84FF;--red:#FF453A;--green:#30D158;--orange:#FF9F0A;--yellow:#FFD60A;--side:380px}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden}
+#map{position:fixed;inset:0;z-index:0;background:#1b1d22}
+body.darktiles .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.88) saturate(.7)}
+.glass{background:var(--glass);backdrop-filter:blur(30px) saturate(180%);-webkit-backdrop-filter:blur(30px) saturate(180%);border:1px solid var(--stroke);box-shadow:0 12px 44px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.09)}
+button,.btn{font:inherit;color:var(--fg);background:rgba(255,255,255,.08);border:1px solid var(--stroke);border-radius:999px;padding:8px 14px;cursor:pointer;transition:.15s;white-space:nowrap;text-decoration:none;display:inline-flex;align-items:center;gap:6px;justify-content:center}
+button:hover,.btn:hover{background:rgba(255,255,255,.16)}button:active{transform:scale(.97)}button:disabled{opacity:.5;cursor:default}
+button.pri{background:var(--acc);border-color:transparent;font-weight:600}button.danger{background:rgba(255,69,58,.2);color:#ff6961}
+button.on{background:var(--fg);color:#000;font-weight:600}
 input,select{font:inherit;color:var(--fg);background:rgba(255,255,255,.07);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;width:100%}
-#side{position:fixed;top:12px;left:12px;bottom:12px;width:360px;border-radius:26px;z-index:500;display:flex;flex-direction:column;overflow:hidden}
-#side header{padding:16px 18px 8px;display:flex;align-items:center;gap:10px}#side header h1{font-size:20px;margin:0;flex:1;letter-spacing:-.3px}
-.pill{font-size:12px;color:var(--mute);padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.07)}
+select option{background:#222}
+#side{position:fixed;top:12px;left:12px;bottom:12px;width:var(--side);border-radius:28px;z-index:500;display:flex;flex-direction:column;overflow:hidden;transition:transform .25s}
+#side header{padding:16px 18px 6px;display:flex;align-items:center;gap:10px}#side header h1{font-size:21px;margin:0;flex:1;letter-spacing:-.4px}
+.pill{font-size:12px;color:var(--mute);padding:3px 9px;border-radius:999px;background:var(--glass2);white-space:nowrap}
 .live{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green);margin-right:6px;box-shadow:0 0 0 0 rgba(48,209,88,.7);animation:pulse 2s infinite}
+.live.off{background:var(--mute);animation:none}
 @keyframes pulse{70%{box-shadow:0 0 0 10px rgba(48,209,88,0)}100%{box-shadow:0 0 0 0 rgba(48,209,88,0)}}
-#list{overflow:auto;padding:4px 10px 10px;flex:1}
+.seg{display:flex;background:rgba(255,255,255,.07);border-radius:999px;padding:3px;margin:6px 14px;gap:2px}
+.seg button{flex:1;border:none;background:none;padding:7px 8px;font-size:14px}.seg button.on{background:rgba(255,255,255,.9);color:#000}
+.chips{display:flex;gap:6px;padding:4px 14px 6px;overflow-x:auto;scrollbar-width:none}.chips::-webkit-scrollbar{display:none}
+.chips button{padding:5px 11px;font-size:13px}
+#search{margin:4px 14px 6px;width:calc(100% - 28px);border-radius:999px;padding:8px 14px}
+#list,#detail{overflow:auto;padding:4px 10px 12px;flex:1}
+#detail{display:none}
 .dev{display:flex;gap:12px;align-items:center;padding:10px;border-radius:18px;cursor:pointer;transition:.15s}
 .dev:hover,.dev.sel{background:rgba(255,255,255,.08)}
-.emo{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;font-size:22px;flex:none}
-.dev .t{flex:1;min-width:0}.dev .n{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dev .s{color:var(--mute);font-size:13px}
-.tag{font-size:11px;padding:2px 7px;border-radius:999px;margin-left:6px;font-weight:600}.tag.lost{background:var(--red)}.tag.guard{background:var(--orange)}
-#tools{position:fixed;top:12px;right:12px;z-index:500;display:flex;gap:8px;padding:6px;border-radius:999px}
-#timeline{position:fixed;left:384px;right:12px;bottom:12px;z-index:500;border-radius:24px;padding:12px 18px;display:none}
-#timeline input[type=range]{padding:0;height:28px;background:none;border:none}
-#timeline .row{display:flex;gap:10px;align-items:center}
-#tlinfo{font-variant-numeric:tabular-nums;color:var(--mute);font-size:13px;min-width:230px}
-.modal{position:fixed;inset:0;z-index:1000;display:none;place-items:center;background:rgba(0,0,0,.4)}
-.modal .card{width:min(440px,92vw);max-height:88vh;overflow:auto;border-radius:28px;padding:22px}
+.emo{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-size:23px;flex:none;position:relative}
+.emo .dot{position:absolute;right:-1px;bottom:-1px;width:13px;height:13px;border-radius:50%;border:2px solid #1c1c22}
+.dev .t{flex:1;min-width:0}.dev .n{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dev .s{color:var(--mute);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .go{opacity:0;transition:.15s;padding:6px 10px;font-size:13px}.dev:hover .go{opacity:1}
+.tag{font-size:10.5px;padding:2px 7px;border-radius:999px;margin-left:6px;font-weight:700;letter-spacing:.2px;vertical-align:1px}
+.tag.lost{background:var(--red)}.tag.guard{background:var(--orange)}.tag.g{background:#34a853}.tag.s{background:#1428a0}.tag.rec{background:var(--red)}
+.empty{color:var(--mute);text-align:center;padding:30px 16px;font-size:14px}
+.dhead{display:flex;align-items:center;gap:12px;padding:6px 6px 10px}
+.dhead .emo{width:58px;height:58px;font-size:29px}
+.dhead h2{margin:0;font-size:21px;letter-spacing:-.3px;line-height:1.15}
+.back{padding:6px 12px;margin:0 6px 6px}
+.card2{background:var(--glass2);border:1px solid rgba(255,255,255,.06);border-radius:18px;padding:12px 14px;margin:8px 4px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:14px}.kv div:nth-child(odd){color:var(--mute)}
+.acts{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 4px}
+.acts button,.acts .btn{flex-direction:column;border-radius:16px;padding:10px 6px;font-size:12.5px;gap:3px}
+.acts .ic{font-size:20px;line-height:1}
+.h3{font-size:13px;color:var(--mute);text-transform:uppercase;letter-spacing:.6px;margin:14px 10px 6px;display:flex;justify-content:space-between;align-items:center}
+.row{display:flex;gap:10px;align-items:center;padding:8px 10px;border-radius:14px;cursor:pointer;font-size:14px}
+.row:hover,.row.sel{background:rgba(255,255,255,.07)}
+.row .m{flex:1;min-width:0}.row .sub{color:var(--mute);font-size:12.5px}
+.badge{font-size:12px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.1);white-space:nowrap}
+.stats3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 4px}
+.stat{background:var(--glass2);border-radius:16px;padding:10px;text-align:center}.stat b{display:block;font-size:18px;font-variant-numeric:tabular-nums}.stat span{font-size:11.5px;color:var(--mute)}
+#tools{position:fixed;top:12px;right:12px;z-index:500;display:flex;gap:6px;padding:6px;border-radius:999px;align-items:center}
+#tools button{padding:8px 12px}
+#layers{position:fixed;top:68px;right:12px;z-index:500;border-radius:20px;padding:8px;display:none;flex-direction:column;gap:4px;min-width:170px}
+#layers button{justify-content:flex-start;border:none;background:none;border-radius:12px}#layers button.on{background:rgba(255,255,255,.14);color:var(--fg)}
+#timeline{position:fixed;left:calc(var(--side) + 24px);right:12px;bottom:12px;z-index:500;border-radius:24px;padding:10px 16px;display:none}
+#timeline input[type=range]{padding:0;height:28px;background:none;border:none;accent-color:var(--acc)}
+#timeline .tl{display:flex;gap:10px;align-items:center}
+#tlinfo{font-variant-numeric:tabular-nums;color:var(--mute);font-size:13px;min-width:210px;text-align:right}
+#tlspeed{width:auto;padding:5px 8px;border-radius:999px;font-size:13px}
+.modal{position:fixed;inset:0;z-index:1000;display:none;place-items:center;background:rgba(0,0,0,.45)}
+.modal .card{width:min(460px,92vw);max-height:88vh;overflow:auto;border-radius:28px;padding:22px}
 .card h2{margin:0 0 12px;font-size:22px}.card label{display:block;font-size:13px;color:var(--mute);margin:12px 0 6px}
 .row2{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}.err{color:#ff6961;font-size:13px;min-height:18px;margin-top:8px}
-.marker{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;font-size:19px;border:3px solid #fff;box-shadow:0 4px 14px rgba(0,0,0,.45)}
-.leaflet-popup-content-wrapper{background:rgba(28,28,34,.85);color:var(--fg);backdrop-filter:blur(20px);border-radius:16px}.leaflet-popup-tip{background:rgba(28,28,34,.85)}
+.marker{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-size:20px;border:3px solid #fff;box-shadow:0 4px 16px rgba(0,0,0,.45);transition:transform .2s}
+.marker.sq{border-radius:13px}.marker.old{filter:grayscale(.6);opacity:.75}.marker.sel{transform:scale(1.22);box-shadow:0 0 0 6px rgba(10,132,255,.45),0 4px 16px rgba(0,0,0,.45)}
+.mlabel{position:absolute;top:44px;left:50%;transform:translateX(-50%);white-space:nowrap;font:600 11.5px -apple-system,system-ui,sans-serif;color:#fff;text-shadow:0 1px 3px #000,0 0 6px #000}
+.me{width:18px;height:18px;border-radius:50%;background:var(--acc);border:3px solid #fff;box-shadow:0 0 0 8px rgba(10,132,255,.25)}
+.leaflet-popup-content-wrapper{background:rgba(28,28,34,.9);color:var(--fg);backdrop-filter:blur(20px);border-radius:16px}.leaflet-popup-tip{background:rgba(28,28,34,.9)}
 .leaflet-popup-content a{color:var(--acc)}
+.leaflet-control-attribution{background:rgba(0,0,0,.45)!important;color:#bbb!important;border-radius:8px 0 0 0}.leaflet-control-attribution a{color:#ddd!important}
+.leaflet-control-zoom{border:none!important;margin:0 12px 70px 0!important}.leaflet-control-zoom a{background:var(--glass)!important;color:var(--fg)!important;border-color:var(--stroke)!important;backdrop-filter:blur(20px)}
 #login{position:fixed;inset:0;z-index:2000;display:none;place-items:center;background:radial-gradient(circle at 30% 20%,#1c2a4a,#000 60%)}
 #login .card{width:min(380px,92vw);border-radius:30px;padding:28px}
 .logo{width:64px;height:64px;border-radius:18px;margin-bottom:12px}
 .sec{border-top:1px solid var(--stroke);margin-top:16px;padding-top:6px}
 .small{font-size:12px;color:var(--mute)}
-@media(max-width:760px){#side{top:auto;left:8px;right:8px;bottom:8px;width:auto;height:44vh}#timeline{left:8px;right:8px;bottom:calc(44vh + 16px)}#tools{top:8px;right:8px}}
+#toasts{position:fixed;top:70px;left:50%;transform:translateX(-50%);z-index:3000;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+#toasts div{padding:11px 16px;border-radius:18px;max-width:380px;font-size:14px;animation:tin .25s}
+@keyframes tin{from{opacity:0;transform:translateY(-8px)}}
+.spin{display:inline-block;animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+#grab{display:none}
+@media(max-width:760px){
+  :root{--side:auto}
+  #side{top:auto;left:0;right:0;bottom:0;width:auto;height:46vh;border-radius:26px 26px 0 0}
+  #side.big{height:86vh}#side.small{height:132px}
+  #grab{display:block;width:40px;height:5px;border-radius:3px;background:rgba(255,255,255,.35);margin:8px auto 0;cursor:pointer}
+  #side header{padding-top:6px}
+  #timeline{left:8px;right:8px;bottom:calc(46vh + 10px)}
+  #tools{top:8px;right:8px;left:8px;justify-content:space-between}#layers{top:64px;right:8px}
+  .leaflet-control-zoom{display:none}
+  #timeline{padding:8px 10px}#timeline .tl{flex-wrap:wrap;gap:6px}#timeline input[type=range]{order:5;flex-basis:100%}#tlinfo{min-width:0;flex:1;font-size:12px;text-align:left}#tools button span{display:none}
+}
 </style></head><body>
 <div id="map"></div>
 <aside id="side" class="glass">
-  <header><img src="/icon.svg" style="width:30px;height:30px;border-radius:8px"><h1>FindMy Ultra</h1><span class="pill" id="st"><span class="live"></span>live</span></header>
-  <div style="padding:0 18px 8px" class="small" id="stats"></div>
+  <div id="grab" onclick="toggleSheet()"></div>
+  <header><img src="/icon.svg" style="width:30px;height:30px;border-radius:8px" alt=""><h1>FindMy Ultra</h1><span class="pill" id="st"><span class="live"></span>live</span></header>
+  <div style="padding:0 18px 4px" class="small" id="stats"></div>
+  <div id="browse">
+    <div class="seg"><button id="tabItems" class="on" onclick="setTab('items')">Objekte</button><button id="tabApple" onclick="setTab('apple')">Geräte</button></div>
+    <input id="search" placeholder="Suchen …" oninput="render()" autocomplete="off">
+    <div class="chips" id="netchips"></div>
+  </div>
   <div id="list"></div>
+  <div id="detail"></div>
 </aside>
 <div id="tools" class="glass">
-  <button onclick="refresh()" title="Standorte aktualisieren (r)">⟳ Aktualisieren</button>
-  <select id="range" style="width:auto;border-radius:999px" onchange="loadHistory()">
-    <option value="3600">1 h</option><option value="21600">6 h</option><option value="86400" selected>24 h</option>
-    <option value="259200">3 T</option><option value="604800">7 T</option><option value="2592000">30 T</option><option value="0">Alles</option></select>
+  <button onclick="refresh()" id="refbtn" title="Alle Standorte aktualisieren (r)">⟳ <span>Aktualisieren</span></button>
+  <button onclick="toggleLayers()" title="Kartenstil">🗺️</button>
+  <button onclick="locateMe()" title="Mein Standort">➤</button>
   <button onclick="fitAll()" title="Alle zeigen (f)">◎</button>
-  <button onclick="openSetup()">⚙︎</button>
+  <button onclick="openSetup()" title="Einstellungen">⚙︎</button>
 </div>
-<div id="timeline" class="glass"><div class="row">
-  <button id="play" onclick="togglePlay()">▶︎</button>
+<div id="layers" class="glass"></div>
+<div id="timeline" class="glass"><div class="tl">
+  <button id="play" onclick="togglePlay()" title="Abspielen (Leertaste)">▶︎</button>
+  <select id="tlspeed" title="Tempo"><option value="700">0,5×</option><option value="350" selected>1×</option><option value="150">2×</option><option value="60">5×</option></select>
   <input type="range" id="slider" min="0" max="0" value="0" oninput="scrub(+this.value)">
-  <div id="tlinfo"></div><button onclick="closeTimeline()">✕</button></div></div>
+  <div id="tlinfo"></div><button onclick="closeDetail()" title="Schließen (Esc)">✕</button></div></div>
+<div id="toasts"></div>
 
 <div id="login"><div class="card glass">
-  <img class="logo" src="/icon.svg"><h2 style="margin:0 0 4px">FindMy Ultra</h2><div class="small" id="loginhint">Melde dich an.</div>
+  <img class="logo" src="/icon.svg" alt=""><h2 style="margin:0 0 4px">FindMy Ultra</h2><div class="small" id="loginhint">Melde dich an.</div>
   <label>Benutzer</label><input id="lu" value="admin" autocomplete="username">
   <label>Passwort</label><input id="lp" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doLogin()">
   <div id="totpbox" style="display:none"><label>2FA-Code</label><input id="lt" inputmode="numeric" autocomplete="one-time-code" onkeydown="if(event.key==='Enter')doLogin()"></div>
@@ -8799,24 +9072,39 @@ input,select{font:inherit;color:var(--fg);background:rgba(255,255,255,.07);borde
 <div class="modal" id="setup"><div class="card glass">
   <h2>Einrichtung</h2>
   <div id="applebox"></div>
-  <div class="sec"><label>Schlüssel importieren (.json / .plist)</label><input type="file" id="keyfiles" multiple>
+  <div class="sec"><label>Schlüssel importieren (.json / .plist / OpenTagViewer-.zip)</label><input type="file" id="keyfiles" multiple>
   <div class="row2"><button onclick="importKeys()">Importieren</button></div><div class="err" id="ierr"></div></div>
+  <div class="sec" id="netbox"></div>
   <div class="sec"><label>Sicherheit</label><div class="row2"><button onclick="registerPasskey()">🔑 Passkey hinzufügen</button><button onclick="changePw()">Passwort ändern</button><button onclick="logoutWeb()">Abmelden</button></div><div class="err" id="serr"></div></div>
-  <div class="sec small">Export: <a href="#" onclick="exp('gpx')">GPX</a> · <a href="#" onclick="exp('csv')">CSV</a> · <a href="#" onclick="exp('json')">JSON</a>. Weitere Einstellungen (Alarme, Bark, Zonen, 2FA) in der iOS-App.</div>
+  <div class="sec small">Export: <a href="#" onclick="exp('gpx')">GPX</a> · <a href="#" onclick="exp('csv')">CSV</a> · <a href="#" onclick="exp('json')">JSON</a>. Weitere Einstellungen (Alarme, Bark, Zonen, 2FA, Google-Anmeldung) in der iOS-App.<br>Kartendaten © OpenStreetMap-Mitwirkende · Satellit © Esri · Gelände © OpenTopoMap – ohne API-Schlüssel, zwischengespeichert vom Server.</div>
   <div class="row2"><button onclick="closeSetup()" style="margin-left:auto">Fertig</button></div>
 </div></div>
 
 <script>
-const $=s=>document.querySelector(s);let devices=[],sel=null,map,layers={},hist=[],histLayer=null,playT=null,es=null;
+const $=s=>document.querySelector(s);
+let devices=[],apple=[],appleOnline={},nets={},tab='items',netFilter='all',sel=null,map,tileLayer,meMarker=null,
+    layers={},alayers={},hist=[],histLayer=null,stayLayer=null,cursor=null,playT=null,es=null,range=+(localStorage.fmuRange||86400),
+    dtab='hist',stays=[],recs=[],busy=new Set();
 const params=new URLSearchParams(location.search);const appMode=location.pathname==='/auth/app';
 const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const ub64=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4)),c=>c.charCodeAt(0));
 async function api(p,o={}){const r=await fetch(p,{credentials:'same-origin',...o,headers:{'Content-Type':'application/json',...(o.headers||{})}});
   let j={};try{j=await r.json()}catch(e){} if(r.status===401&&!p.includes('/auth/')){showLogin();throw new Error('auth')} if(!r.ok&&j.ok!==false)j.error=j.error||r.statusText; if(!r.ok)throw Object.assign(new Error(j.error||r.statusText),{j});return j}
-const ago=ts=>{const s=Date.now()/1000-ts;if(s<60)return'gerade eben';if(s<3600)return`vor ${Math.round(s/60)} min`;if(s<86400)return`vor ${(s/3600).toFixed(1)} h`;return`vor ${(s/86400).toFixed(1)} T`};
-const fmt=ts=>new Date(ts*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
-const bat={full:'🔋',medium:'🔋',low:'🪫',critical:'🪫'};
+const ago=ts=>{if(!ts)return'–';const s=Date.now()/1000-ts;if(s<60)return'gerade eben';if(s<3600)return`vor ${Math.round(s/60)} min`;if(s<86400)return`vor ${Math.round(s/3600)} h`;if(s<86400*30)return`vor ${Math.round(s/86400)} T`;return new Date(ts*1000).toLocaleDateString('de-DE')};
+const fmt=ts=>new Date(ts*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
+const fmtS=ts=>new Date(ts*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const hm=ts=>new Date(ts*1000).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'});
+const dur=s=>{s=Math.round(s/60);if(s<60)return s+' min';const h=Math.floor(s/60);if(h<48)return h+' h '+(s%60?s%60+' min':'');return Math.round(h/24)+' T'};
+const km=m=>m<1000?Math.round(m)+' m':(m/1000).toFixed(m<10000?1:0).replace('.',',')+' km';
+const ageColor=ts=>{if(!ts)return'#8e8e93';const s=Date.now()/1000-ts;return s<900?'#30D158':s<3600*3?'#FFD60A':s<86400?'#FF9F0A':'#FF453A'};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const bat={full:'🔋 voll',medium:'🔋 mittel',low:'🪫 schwach',critical:'🪫 kritisch'};
+const hav=(a,b,c,d)=>{const R=6371e3,r=x=>x*Math.PI/180,dl=r(c-a),dn=r(d-b);const h=Math.sin(dl/2)**2+Math.cos(r(a))*Math.cos(r(c))*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
+const RANGES=[[3600,'1 h'],[21600,'6 h'],[86400,'24 h'],[259200,'3 T'],[604800,'7 T'],[2592000,'30 T'],[0,'Alles']];
+const netOf=d=>d.network||'apple';
+function toast(t,ms=5000){const d=document.createElement('div');d.className='glass';d.textContent=t;$('#toasts').appendChild(d);setTimeout(()=>d.remove(),ms)}
 
+// ── Anmeldung ──────────────────────────────────────────────────────────────
 function showLogin(msg){$('#login').style.display='grid';if(msg)$('#loginhint').textContent=msg}
 async function doLogin(){$('#lerr').textContent='';try{const j=await api('/api/auth/login',{method:'POST',body:JSON.stringify({username:$('#lu').value,password:$('#lp').value,totp:$('#lt').value,label:'Web '+navigator.platform})});afterLogin(j)}
   catch(e){if(e.j&&e.j.need_totp){$('#totpbox').style.display='block';$('#lt').focus()}$('#lerr').textContent=e.message}}
@@ -8834,7 +9122,6 @@ async function registerPasskey(){$('#serr').textContent='';try{const o=await api
 async function changePw(){const cur=prompt('Aktuelles Passwort');if(cur===null)return;const nw=prompt('Neues Passwort (min. 8 Zeichen)');if(!nw)return;let totp='';
   try{await api('/api/auth/password',{method:'POST',body:JSON.stringify({current:cur,new:nw})})}catch(e){if(e.j&&e.j.need_totp){totp=prompt('2FA-Code');try{await api('/api/auth/password',{method:'POST',body:JSON.stringify({current:cur,new:nw,totp})})}catch(e2){return alert(e2.message)}}else return alert(e.message)}alert('Passwort geändert ✅')}
 async function logoutWeb(){await api('/api/auth/logout',{method:'POST'}).catch(()=>{});location.reload()}
-
 async function appFlow(){ // ASWebAuthenticationSession der iOS-App
   const action=params.get('action');const cb=params.get('callback')||'findmyultra';
   if(action==='register'){document.body.innerHTML='<div style="display:grid;place-items:center;height:100%;padding:24px;text-align:center"><div class="glass" style="padding:28px;border-radius:28px;max-width:380px"><img class="logo" src="/icon.svg"><h2>Passkey hinzufügen</h2><p class="small">Tippe auf den Button, um einen Passkey für FindMy Ultra zu erstellen.</p><button class="pri" id="go">🔑 Passkey erstellen</button><div class="err" id="serr"></div></div></div>';
@@ -8842,45 +9129,214 @@ async function appFlow(){ // ASWebAuthenticationSession der iOS-App
     $('#go').onclick=async()=>{const ok=await registerPasskey();await api('/api/auth/logout',{method:'POST'}).catch(()=>{});location.href=cb+'://passkey?ok='+(ok?1:0)};return}
   showLogin('Mit Passkey oder Passwort bei FindMy Ultra anmelden.');}
 
-function initMap(){if(map)return;map=L.map('map',{zoomControl:false,attributionControl:true}).setView([51.16,10.45],6);
-  const dark=matchMedia('(prefers-color-scheme: dark)').matches;
-  L.tileLayer(`https://{s}.basemaps.cartocdn.com/${dark?'dark_all':'rastertiles/voyager'}/{z}/{x}/{y}{r}.png`,{maxZoom:20,attribution:'© OpenStreetMap © CARTO'}).addTo(map)}
-function icon(d){return L.divIcon({className:'',html:`<div class="marker" style="background:${d.color}">${d.emoji||'📍'}</div>`,iconSize:[38,38],iconAnchor:[19,19]})}
-function render(){const l=$('#list');l.innerHTML='';
-  for(const d of devices){const e=document.createElement('div');e.className='dev'+(sel===d.id?' sel':'');const last=d.last;
-    e.innerHTML=`<div class="emo" style="background:${d.color}33">${d.emoji||'📍'}</div><div class="t"><div class="n">${esc(d.name)}${d.network&&d.network!=='apple'?`<span class="tag" style="background:${d.network==='google'?'#34a853':'#1428a0'}">${d.network==='google'?'GOOGLE':'SAMSUNG'}</span>`:''}${d.lost.enabled?'<span class="tag lost">VERLOREN</span>':''}${d.alerts.guard.enabled?'<span class="tag guard">WACHE</span>':''}</div>
-    <div class="s">${last?ago(last.ts)+' · ±'+(last.accuracy??'?')+' m':'noch kein Standort'} ${d.battery?bat[d.battery]:''} · ${d.total} Pkt.</div></div>`;
-    e.onclick=()=>select(d.id);l.appendChild(e);
-    if(last){const ll=[last.lat,last.lon];if(!layers[d.id]){layers[d.id]={m:L.marker(ll,{icon:icon(d)}).addTo(map).on('click',()=>select(d.id)),c:L.circle(ll,{radius:last.accuracy||10,color:d.color,weight:1,fillOpacity:.12}).addTo(map)}}
-      else{layers[d.id].m.setLatLng(ll).setIcon(icon(d));layers[d.id].c.setLatLng(ll).setRadius(last.accuracy||10)}
-      layers[d.id].m.bindPopup(popup(d,last))}}}
-const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-function popup(d,r){return `<b>${d.emoji||''} ${esc(d.name)}</b><br>${fmt(r.ts)} (${ago(r.ts)})<br>±${r.accuracy??'?'} m · empfangen +${Math.round((r.received_at-r.ts)/60)} min${r.batch_size>1?' · Batch ×'+r.batch_size:''}<br><a target="_blank" href="https://maps.apple.com/?ll=${r.lat},${r.lon}&q=${encodeURIComponent(d.name)}">In Apple Karten öffnen</a>`}
-function fitAll(){const pts=devices.filter(d=>d.last).map(d=>[d.last.lat,d.last.lon]);if(pts.length)map.fitBounds(pts,{padding:[80,80],maxZoom:16})}
-async function select(id){sel=id;render();await loadHistory()}
-async function loadHistory(){if(!sel)return;const r=+$('#range').value;const since=r?Date.now()/1000-r:'';
-  const j=await api(`/api/devices/${encodeURIComponent(sel)}/reports?since=${since}`);hist=j.reports;const d=devices.find(x=>x.id===sel);
-  if(histLayer)histLayer.remove();histLayer=L.layerGroup().addTo(map);if(!hist.length){$('#timeline').style.display='none';return}
-  const ll=hist.map(p=>[p.lat,p.lon]);L.polyline(ll,{color:d.color,weight:4,opacity:.85}).addTo(histLayer);
-  hist.forEach((p,i)=>L.circleMarker([p.lat,p.lon],{radius:4,color:'#fff',weight:1,fillColor:d.color,fillOpacity:.25+.75*i/hist.length}).bindPopup(popup(d,p)).addTo(histLayer));
-  map.fitBounds(ll,{padding:[80,80],maxZoom:17});$('#timeline').style.display='block';const s=$('#slider');s.max=hist.length-1;s.value=hist.length-1;scrub(hist.length-1,true)}
-let cursor=null;function scrub(i,nofly){const p=hist[i];if(!p)return;const d=devices.find(x=>x.id===sel);
-  $('#tlinfo').textContent=`${i+1}/${hist.length} · ${fmt(p.ts)} · ±${p.accuracy??'?'} m${p.late?' · nachgereicht':''}`;
-  if(!cursor)cursor=L.circleMarker([p.lat,p.lon],{radius:9,color:'#fff',weight:3,fillColor:d.color,fillOpacity:1}).addTo(map);else cursor.setLatLng([p.lat,p.lon]).setStyle({fillColor:d.color});if(!nofly)map.panTo([p.lat,p.lon],{animate:true})}
-function togglePlay(){if(playT){clearInterval(playT);playT=null;$('#play').textContent='▶︎';return}const s=$('#slider');if(+s.value>=hist.length-1)s.value=0;$('#play').textContent='❚❚';
-  playT=setInterval(()=>{if(+s.value>=hist.length-1)return togglePlay();s.value=+s.value+1;scrub(+s.value)},350)}
-function closeTimeline(){$('#timeline').style.display='none';if(histLayer)histLayer.remove();if(cursor){cursor.remove();cursor=null}sel=null;render()}
-async function refresh(){$('#st').innerHTML='⟳ lädt …';try{const j=await api('/api/refresh',{method:'POST',body:JSON.stringify({wait:true})});$('#st').innerHTML=`<span class="live"></span>${j.new||0} neu`}catch(e){$('#st').textContent='Fehler'}}
-async function loadDevices(){const j=await api('/api/devices');devices=j.devices;render()}
-function stats(s){const a=s.apple||{};$('#stats').textContent=`${s.stats.total} Standorte · heute ${s.stats.today} · Batches ${s.stats.batches} · ${a.state==='logged_in'?'Apple ✓':'Apple ✗ – ⚙︎ öffnen'}${s.polling?' · ruft ab …':''}`}
-function live(){if(es)es.close();es=new EventSource('/api/events');
-  es.addEventListener('status',e=>stats(JSON.parse(e.data)));es.addEventListener('devices',e=>{devices=JSON.parse(e.data).devices;render()});
-  es.addEventListener('device',()=>loadDevices());
-  es.addEventListener('reports',e=>{const j=JSON.parse(e.data);if(j.device_id===sel)loadHistory();loadDevices()});
-  es.addEventListener('notification',e=>{const n=JSON.parse(e.data);toast(n.title+' – '+n.body)});es.onerror=()=>setTimeout(live,4000)}
-function toast(t){const d=document.createElement('div');d.className='glass';d.style.cssText='position:fixed;top:70px;right:12px;z-index:3000;padding:12px 16px;border-radius:18px;max-width:340px';d.textContent=t;document.body.appendChild(d);setTimeout(()=>d.remove(),7000)}
+// ── Karte (ohne API-Schlüssel) ─────────────────────────────────────────────
+const STYLES={
+  auto:{label:'🌗 Automatisch'},
+  osm:{label:'🗺️ Standard',src:'osm',max:19,attr:'© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>-Mitwirkende',direct:'https://tile.openstreetmap.org/{z}/{x}/{y}.png'},
+  dark:{label:'🌙 Dunkel',src:'osm',max:19,dark:true,attr:'© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>-Mitwirkende',direct:'https://tile.openstreetmap.org/{z}/{x}/{y}.png'},
+  sat:{label:'🛰️ Satellit',src:'sat',max:19,ext:'jpg',attr:'Bilder © Esri, Maxar, Earthstar Geographics',direct:'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'},
+  topo:{label:'⛰️ Gelände',src:'topo',max:17,attr:'© OpenStreetMap-Mitwirkende, SRTM · Stil © <a href="https://opentopomap.org" target="_blank">OpenTopoMap</a>',direct:'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png'}};
+let mapStyle=localStorage.fmuStyle||'auto';
+const sysDark=matchMedia('(prefers-color-scheme: dark)');
+function resolvedStyle(){return mapStyle==='auto'?(sysDark.matches?'dark':'osm'):mapStyle}
+function setStyle(k,save=true){mapStyle=k;if(save)localStorage.fmuStyle=k;const s=STYLES[resolvedStyle()];
+  if(tileLayer)tileLayer.remove();let fails=0,loads=0,direct=false;
+  const proxied=`/tiles/${s.src}/{z}/{x}/{y}.${s.ext||'png'}`;
+  tileLayer=L.tileLayer(proxied,{maxZoom:20,maxNativeZoom:s.max,attribution:s.attr,subdomains:'abc',crossOrigin:false,keepBuffer:4}).addTo(map);
+  tileLayer.on('tileload',()=>loads++);
+  // Kommt der Server selbst nicht an die Kacheln (Firewall), lädt der Browser sie direkt – weiterhin ohne Schlüssel.
+  tileLayer.on('tileerror',()=>{if(direct||++fails<4||loads>fails)return;direct=true;tileLayer.setUrl(s.direct);toast('Kartenkacheln kommen direkt vom Anbieter (Server erreicht ihn nicht).')});
+  document.body.classList.toggle('darktiles',!!s.dark);
+  renderLayers()}
+sysDark.addEventListener?.('change',()=>{if(mapStyle==='auto')setStyle('auto',false)});
+function renderLayers(){$('#layers').innerHTML=Object.entries(STYLES).map(([k,s])=>`<button class="${k===mapStyle?'on':''}" onclick="setStyle('${k}');toggleLayers(false)">${s.label}</button>`).join('')}
+function toggleLayers(v){const e=$('#layers');const show=v===undefined?e.style.display!=='flex':v;e.style.display=show?'flex':'none'}
+function initMap(){if(map)return;map=L.map('map',{zoomControl:false,attributionControl:true,worldCopyJump:true}).setView([51.16,10.45],6);
+  L.control.zoom({position:'bottomright'}).addTo(map);setStyle(mapStyle,false);map.on('click',()=>toggleLayers(false))}
+function locateMe(){if(!navigator.geolocation)return toast('Standort im Browser nicht verfügbar');
+  navigator.geolocation.getCurrentPosition(p=>{const ll=[p.coords.latitude,p.coords.longitude];
+    if(!meMarker)meMarker=L.marker(ll,{icon:L.divIcon({className:'',html:'<div class="me"></div>',iconSize:[18,18],iconAnchor:[9,9]}),zIndexOffset:1000}).addTo(map).bindPopup('Du bist hier');else meMarker.setLatLng(ll);
+    map.flyTo(ll,Math.max(map.getZoom(),15))},e=>toast('Standort nicht verfügbar: '+e.message),{enableHighAccuracy:true,timeout:10000})}
 
-async function openSetup(){$('#setup').style.display='grid';renderApple(await api('/api/apple/status'))}
+// ── Liste ──────────────────────────────────────────────────────────────────
+function setTab(t){tab=t;$('#tabItems').classList.toggle('on',t==='items');$('#tabApple').classList.toggle('on',t==='apple');render();fitAll()}
+function netChips(){const have=new Set(devices.map(netOf));const order=[['all','Alle'],['apple',' Apple'],['google','Google'],['samsung','Samsung']];
+  const show=tab==='items'&&have.size>1;$('#netchips').style.display=show?'flex':'none';if(!show)return;
+  $('#netchips').innerHTML=order.filter(([k])=>k==='all'||have.has(k)).map(([k,l])=>`<button class="${netFilter===k?'on':''}" onclick="netFilter='${k}';render();fitAll()">${l} <span class="small">${k==='all'?devices.length:devices.filter(d=>netOf(d)===k).length}</span></button>`).join('')}
+function visItems(){const q=$('#search').value.trim().toLowerCase();return devices.filter(d=>d.enabled!==false&&(netFilter==='all'||netOf(d)===netFilter)&&(!q||d.name.toLowerCase().includes(q)))}
+function visApple(){const q=$('#search').value.trim().toLowerCase();return apple.filter(d=>!q||(d.name||'').toLowerCase().includes(q))}
+function netTag(d){const n=netOf(d);return n==='google'?'<span class="tag g">GOOGLE</span>':n==='samsung'?'<span class="tag s">SAMSUNG</span>':''}
+function render(){netChips();const l=$('#list');
+  if(tab==='items'){const v=visItems();
+    l.innerHTML=v.length?'':`<div class="empty">${devices.length?'Keine Treffer.':'Noch keine Objekte.<br>⚙︎ öffnen, um Schlüssel zu importieren oder AirTags aus iCloud zu holen (iOS-App).'}</div>`;
+    for(const d of v){const e=document.createElement('div');e.className='dev'+(sel&&sel.kind==='item'&&sel.id===d.id?' sel':'');const last=d.last;
+      e.innerHTML=`<div class="emo" style="background:${d.color}33">${d.emoji||'📍'}<span class="dot" style="background:${ageColor(last&&last.ts)}"></span></div><div class="t"><div class="n">${esc(d.name)}${netTag(d)}${d.lost.enabled?'<span class="tag lost">VERLOREN</span>':''}${d.alerts.guard.enabled?'<span class="tag guard">WACHE</span>':''}</div>
+      <div class="s">${last?ago(last.ts)+' · ±'+(last.accuracy??'?')+' m':'noch kein Standort'}${d.battery?' · '+bat[d.battery].split(' ')[0]:''}</div></div>
+      <button class="go" title="Jetzt orten" onclick="event.stopPropagation();locateItem('${esc(d.id)}')">${busy.has(d.id)?'<span class="spin">⟳</span>':'📍'}</button>`;
+      e.onclick=()=>openItem(d.id);l.appendChild(e)}}
+  else{const v=visApple();
+    l.innerHTML=v.length?'':`<div class="empty">${apple.length?'Keine Treffer.':'Noch keine Apple-Geräte.<br>iCloud in der iOS-App verbinden oder AirPods-Schlüssel zuordnen.'}</div>`;
+    for(const d of v){const e=document.createElement('div');e.className='dev'+(sel&&sel.kind==='apple'&&sel.id===d.id?' sel':'');const b=d.best;
+      e.innerHTML=`<div class="emo" style="background:rgba(255,255,255,.1);border-radius:14px">${d.emoji||devEmoji(d)}<span class="dot" style="background:${ageColor(b&&b.ts)}"></span></div><div class="t"><div class="n">${esc(d.name)}${d.active_session?'<span class="tag rec">● REC</span>':''}</div>
+      <div class="s">${b?ago(b.ts)+' · '+(b.source==='online'?'online':'Wo-ist-Netz'):'kein Standort'}${d.battery_level!=null?' · '+Math.round(d.battery_level*100)+' %':''}</div></div>`;
+      e.onclick=()=>openApple(d.id);l.appendChild(e)}}
+  drawMarkers()}
+function devEmoji(d){const c=(d.device_class||d.model||'').toLowerCase();return d.mode==='airpods'||c.includes('accessory')||c.includes('airpods')?'🎧':c.includes('ipad')?'📱':c.includes('mac')?'💻':c.includes('watch')?'⌚️':c.includes('iphone')?'📱':''}
+function icon(d,isSel,old,sq,label){return L.divIcon({className:'',html:`<div class="marker${sq?' sq':''}${old?' old':''}${isSel?' sel':''}" style="background:${d.color||'#3a3a40'}">${d.emoji||(sq?devEmoji(d):'📍')}</div><div class="mlabel">${esc(label)}</div>`,iconSize:[40,40],iconAnchor:[20,20]})}
+function drawMarkers(){if(!map)return;const isolate=sel&&hist.length;
+  const keepI=new Set(),keepA=new Set();
+  const items=tab==='items'?visItems():[];const apps=tab==='apple'?visApple():[];
+  for(const d of items){const last=d.last;if(!last)continue;if(isolate&&!(sel.kind==='item'&&sel.id===d.id))continue;keepI.add(d.id);const ll=[last.lat,last.lon];const s=sel&&sel.kind==='item'&&sel.id===d.id;const old=Date.now()/1000-last.ts>86400;
+    if(!layers[d.id])layers[d.id]={m:L.marker(ll).addTo(map).on('click',()=>openItem(d.id)),c:L.circle(ll,{radius:last.accuracy||10,color:d.color,weight:1,fillOpacity:.1,interactive:false}).addTo(map)};
+    layers[d.id].m.setLatLng(ll).setIcon(icon(d,s,old,false,d.name)).setZIndexOffset(s?900:0);layers[d.id].c.setLatLng(ll).setRadius(last.accuracy||10).setStyle({color:d.color})}
+  for(const d of apps){const b=d.best;if(!b)continue;if(isolate&&!(sel.kind==='apple'&&sel.id===d.id))continue;keepA.add(d.id);const ll=[b.lat,b.lon];const s=sel&&sel.kind==='apple'&&sel.id===d.id;
+    if(!alayers[d.id])alayers[d.id]={m:L.marker(ll).addTo(map).on('click',()=>openApple(d.id)),c:L.circle(ll,{radius:b.accuracy||10,color:'#0A84FF',weight:1,fillOpacity:.1,interactive:false}).addTo(map)};
+    alayers[d.id].m.setLatLng(ll).setIcon(icon(d,s,Date.now()/1000-b.ts>86400,true,d.name)).setZIndexOffset(s?900:0);alayers[d.id].c.setLatLng(ll).setRadius(b.accuracy||10)}
+  for(const [k,v] of Object.entries(layers))if(!keepI.has(k)){v.m.remove();v.c.remove();delete layers[k]}
+  for(const [k,v] of Object.entries(alayers))if(!keepA.has(k)){v.m.remove();v.c.remove();delete alayers[k]}}
+function fitAll(){if(!map)return;const pts=tab==='items'?visItems().filter(d=>d.last).map(d=>[d.last.lat,d.last.lon]):visApple().filter(d=>d.best).map(d=>[d.best.lat,d.best.lon]);
+  if(pts.length)map.fitBounds(pts,{padding:padding(),maxZoom:16})}
+function padding(){return innerWidth>760?[80,80]:[60,40]}
+function fitOpts(){return innerWidth>760?{paddingTopLeft:[400,80],paddingBottomRight:[60,110],maxZoom:17}:{paddingTopLeft:[30,70],paddingBottomRight:[30,innerHeight*.48],maxZoom:17}}
+
+// ── Detailansicht ──────────────────────────────────────────────────────────
+function showDetail(on){$('#detail').style.display=on?'block':'none';$('#list').style.display=on?'none':'block';$('#browse').style.display=on?'none':'block';if(on)$('#detail').scrollTop=0}
+function closeDetail(){stopPlay();sel=null;hist=[];stays=[];if(histLayer){histLayer.remove();histLayer=null}if(stayLayer){stayLayer.remove();stayLayer=null}if(cursor){cursor.remove();cursor=null}
+  $('#timeline').style.display='none';showDetail(false);render()}
+function rangeChips(){return `<div class="chips" style="padding:4px 4px 2px">${RANGES.map(([v,l])=>`<button class="${range===v?'on':''}" onclick="setRange(${v})">${l}</button>`).join('')}</div>`}
+function setRange(v){range=v;localStorage.fmuRange=v;loadHistory()}
+async function openItem(id){stopPlay();sel={kind:'item',id};dtab=dtab||'hist';showDetail(true);renderItemDetail();render();
+  const d=devices.find(x=>x.id===id);if(d&&d.last)map.flyTo([d.last.lat,d.last.lon],Math.max(map.getZoom(),15),{duration:.6});await loadHistory()}
+function renderItemDetail(){const d=devices.find(x=>x.id===sel.id);if(!d)return closeDetail();const r=d.last;
+  const dist=hist.length>1?hist.slice(1).reduce((a,p,i)=>a+hav(hist[i].lat,hist[i].lon,p.lat,p.lon),0):0;
+  $('#detail').innerHTML=`<button class="back" onclick="closeDetail()">‹ Alle</button>
+  <div class="dhead"><div class="emo" style="background:${d.color}33">${d.emoji||'📍'}</div><div style="min-width:0"><h2>${esc(d.name)}${netTag(d)}</h2>
+    <div class="small">${r?`<span style="color:${ageColor(r.ts)}">●</span> ${ago(r.ts)} · ${fmt(r.ts)}`:'noch kein Standort'}</div></div></div>
+  ${r?`<div class="card2"><div id="addr" style="font-weight:600;margin-bottom:6px">${r.lat.toFixed(5)}, ${r.lon.toFixed(5)}</div><div class="kv">
+    <div>Genauigkeit</div><div>±${r.accuracy??'?'} m</div>
+    <div>Empfangen</div><div>${r.received_at?ago(r.received_at)+(r.received_at-r.ts>120?` (+${dur(r.received_at-r.ts)} verzögert)`:''):'–'}</div>
+    ${d.battery?`<div>Akku</div><div>${bat[d.battery]}</div>`:''}
+    ${d.model?`<div>Modell</div><div>${esc(d.model)}</div>`:''}
+    <div>Gesamt</div><div>${d.total} Standorte${d.first_ts?' seit '+new Date(d.first_ts*1000).toLocaleDateString('de-DE'):''}</div></div></div>`:''}
+  <div class="acts">
+    <button onclick="locateItem('${esc(d.id)}')" ${busy.has(d.id)?'disabled':''}><span class="ic">${busy.has(d.id)?'<span class="spin">⟳</span>':'📍'}</span>${busy.has(d.id)?'Ortet …':'Orten'}</button>
+    ${r?`<a class="btn" target="_blank" rel="noopener" href="https://www.openstreetmap.org/directions?route=%3B${r.lat}%2C${r.lon}"><span class="ic">🧭</span>Route</a>
+    <button onclick="map.flyTo([${r.lat},${r.lon}],17)"><span class="ic">◎</span>Zentrieren</button>`:'<span></span><span></span>'}
+  </div>
+  ${r?`<div class="small" style="margin:0 10px">Öffnen in: <a href="https://maps.apple.com/?ll=${r.lat},${r.lon}&q=${encodeURIComponent(d.name)}" target="_blank" style="color:var(--acc)">Apple Karten</a> · <a href="https://www.google.com/maps/search/?api=1&query=${r.lat},${r.lon}" target="_blank" style="color:var(--acc)">Google Maps</a> · <a href="https://www.openstreetmap.org/?mlat=${r.lat}&mlon=${r.lon}#map=17/${r.lat}/${r.lon}" target="_blank" style="color:var(--acc)">OSM</a></div>`:''}
+  <div class="h3">Verlauf</div>${rangeChips()}
+  <div class="stats3"><div class="stat"><b>${hist.length}</b><span>Punkte</span></div><div class="stat"><b>${km(dist)}</b><span>Strecke</span></div><div class="stat"><b>${stays.length}</b><span>Aufenthalte</span></div></div>
+  <div class="seg" style="margin:8px 4px"><button class="${dtab==='hist'?'on':''}" onclick="dtab='hist';renderItemDetail()">Punkte</button><button class="${dtab==='stays'?'on':''}" onclick="dtab='stays';renderItemDetail()">Aufenthalte</button></div>
+  <div id="dl">${dtab==='hist'?histRows():stayRows()}</div>
+  <div class="small" style="margin:12px 10px">Export dieses Zeitraums: <a href="#" onclick="exp('gpx')" style="color:var(--acc)">GPX</a> · <a href="#" onclick="exp('csv')" style="color:var(--acc)">CSV</a></div>`;
+  if(r)loadAddr(r.lat,r.lon)}
+function histRows(){if(!hist.length)return'<div class="empty">Keine Standorte in diesem Zeitraum.</div>';
+  const cur=+$('#slider').value;let out='',lastDay='';
+  for(let i=hist.length-1;i>=Math.max(0,hist.length-400);i--){const p=hist[i];const day=new Date(p.ts*1000).toLocaleDateString('de-DE',{weekday:'long',day:'2-digit',month:'long'});
+    if(day!==lastDay){out+=`<div class="h3" style="margin-top:10px">${day}</div>`;lastDay=day}
+    out+=`<div class="row${i===cur?' sel':''}" onclick="scrub(${i})"><span style="color:${ageColor(p.ts)}">●</span><div class="m">${hm(p.ts)} <span class="sub">· ±${p.accuracy??'?'} m${p.role?' · '+esc(p.role):p.source==='online'?' · online':''}${p.late?' · nachgereicht':''}${p.batch_size>1?' · Batch ×'+p.batch_size:''}</span></div></div>`}
+  if(hist.length>400)out+=`<div class="empty">… ${hist.length-400} ältere Punkte (Zeitleiste nutzen)</div>`;return out}
+function stayRows(){if(!stays.length)return'<div class="empty">Keine Aufenthalte erkannt.</div>';
+  return stays.slice().reverse().map(s=>`<div class="row" onclick="map.flyTo([${s.lat},${s.lon}],17)"><span style="font-size:18px">${s.ongoing?'🟢':'📌'}</span><div class="m">${fmt(s.start)} – ${s.ongoing?'jetzt':hm(s.end)}<div class="sub">${s.points} Punkte · Radius ${Math.round(s.radius)} m</div></div><span class="badge">${dur(s.duration)}</span></div>`).join('')}
+const addrCache={};
+async function loadAddr(lat,lon){const k=lat.toFixed(4)+','+lon.toFixed(4);const set=t=>{const e=$('#addr');if(e&&t)e.textContent=t};
+  if(k in addrCache)return set(addrCache[k]);try{const j=await api(`/api/geocode?lat=${lat}&lon=${lon}`);addrCache[k]=j.address;set(j.address)}catch(e){}}
+async function locateItem(id){if(busy.has(id))return;busy.add(id);render();if(sel&&sel.id===id&&sel.kind==='item')renderItemDetail();
+  const d=devices.find(x=>x.id===id);toast(`📍 ${d?d.name:'Objekt'} wird geortet …`+(d&&netOf(d)==='google'?' (Google kann bis 2 min dauern)':''),3500);
+  try{const j=await api('/api/refresh',{method:'POST',body:JSON.stringify({device_id:id,wait:true,full:true,timeout:netOf(d||{})==='google'?190:90})});
+    toast(j.error?`⚠️ ${j.error}`:j.timeout?'⏳ Abruf läuft noch im Hintergrund …':`✅ ${j.new||0} neue Standorte`)}
+  catch(e){toast('❌ '+e.message)}finally{busy.delete(id);await loadDevices();if(sel&&sel.id===id){await loadHistory()}}}
+async function loadHistory(){if(!sel)return;const since=range?Date.now()/1000-range:'';
+  if(sel.kind==='item'){const id=sel.id;const [h,s]=await Promise.all([api(`/api/devices/${encodeURIComponent(id)}/reports?since=${since}`),api(`/api/devices/${encodeURIComponent(id)}/stays?since=${since}`).catch(()=>({stays:[]}))]);
+    if(!sel||sel.id!==id)return;hist=h.reports;stays=s.stays||[];drawHistory(devices.find(x=>x.id===id)?.color||'#0A84FF');renderItemDetail()}
+  else{await loadAppleHistory()}}
+function drawHistory(color,nofit){if(histLayer)histLayer.remove();if(stayLayer)stayLayer.remove();histLayer=L.layerGroup().addTo(map);stayLayer=L.layerGroup().addTo(map);
+  if(cursor){cursor.remove();cursor=null}drawMarkers();
+  if(!hist.length){$('#timeline').style.display='none';return}
+  const ll=hist.map(p=>[p.lat,p.lon]);
+  L.polyline(ll,{color:'#000',weight:7,opacity:.25}).addTo(histLayer);L.polyline(ll,{color,weight:4,opacity:.9,lineJoin:'round'}).addTo(histLayer);
+  const n=hist.length,step=Math.max(1,Math.floor(n/600));
+  hist.forEach((p,i)=>{if(i%step&&i!==n-1)return;L.circleMarker([p.lat,p.lon],{radius:i===n-1?6:3.5,color:'#fff',weight:1,fillColor:color,fillOpacity:.25+.75*i/n}).on('click',()=>scrub(i)).addTo(histLayer)});
+  L.circleMarker(ll[0],{radius:7,color:'#fff',weight:2,fillColor:'#30D158',fillOpacity:1}).bindTooltip('Start '+fmt(hist[0].ts)).addTo(histLayer);
+  for(const s of stays)L.circle([s.lat,s.lon],{radius:s.radius,color:'#FF9F0A',weight:2,dashArray:'4 4',fillOpacity:.12}).bindTooltip(`Aufenthalt ${dur(s.duration)} · ${fmt(s.start)}`).addTo(stayLayer);
+  if(!nofit)map.fitBounds(ll,fitOpts());$('#timeline').style.display='block';const sl=$('#slider');sl.max=n-1;sl.value=n-1;scrub(n-1,true)}
+function scrub(i,nofly){const p=hist[i];if(!p)return;$('#slider').value=i;const color=sel&&sel.kind==='item'?(devices.find(x=>x.id===sel.id)?.color||'#0A84FF'):'#0A84FF';
+  const prev=hist[i-1];const sp=prev&&p.ts>prev.ts?hav(prev.lat,prev.lon,p.lat,p.lon)/(p.ts-prev.ts)*3.6:null;
+  $('#tlinfo').textContent=`${i+1}/${hist.length} · ${fmtS(p.ts)} · ±${p.accuracy??'?'} m${sp!=null&&sp<400&&sp>1?` · ~${Math.round(sp)} km/h`:''}${p.role?' · '+p.role:''}`;
+  if(!cursor)cursor=L.circleMarker([p.lat,p.lon],{radius:10,color:'#fff',weight:3,fillColor:color,fillOpacity:1}).addTo(map);else cursor.setLatLng([p.lat,p.lon]).setStyle({fillColor:color});
+  cursor.bringToFront();if(!nofly&&!map.getBounds().pad(-.15).contains([p.lat,p.lon]))map.panTo([p.lat,p.lon],{animate:true});
+  document.querySelectorAll('#dl .row.sel').forEach(e=>e.classList.remove('sel'))}
+function stopPlay(){if(playT){clearInterval(playT);playT=null;$('#play').textContent='▶︎'}}
+function togglePlay(){if(playT)return stopPlay();const s=$('#slider');if(+s.value>=hist.length-1)s.value=0;$('#play').textContent='❚❚';
+  const tick=()=>{if(+s.value>=hist.length-1)return stopPlay();s.value=+s.value+1;scrub(+s.value)};playT=setInterval(tick,+$('#tlspeed').value)}
+$('#tlspeed').onchange=()=>{if(playT){stopPlay();togglePlay()}};
+
+// ── Apple-Geräte ───────────────────────────────────────────────────────────
+const ROLE={main:'Gerät',left:'Links',right:'Rechts',case:'Case'};
+async function openApple(id){stopPlay();sel={kind:'apple',id};dtab='parts';hist=[];stays=[];recs=[];showDetail(true);renderAppleDetail();render();
+  const d=apple.find(x=>x.id===id);if(d&&d.best)map.flyTo([d.best.lat,d.best.lon],Math.max(map.getZoom(),15),{duration:.6});
+  if(histLayer){histLayer.remove();histLayer=null}$('#timeline').style.display='none';
+  recs=(await api(`/api/apple-devices/${encodeURIComponent(id)}/sessions`).catch(()=>({sessions:[]}))).sessions;if(sel&&sel.id===id)renderAppleDetail()}
+function renderAppleDetail(){const d=apple.find(x=>x.id===sel.id);if(!d)return closeDetail();const b=d.best;const on=d.online;const fmip=d.kind==='fmip';
+  const cs=d.case_status;const sep=(d.separation||[]).filter(x=>x.state==='separated');
+  $('#detail').innerHTML=`<button class="back" onclick="closeDetail()">‹ Alle Geräte</button>
+  <div class="dhead"><div class="emo" style="background:rgba(255,255,255,.1);border-radius:16px">${d.emoji||devEmoji(d)}</div><div style="min-width:0"><h2>${esc(d.name)}</h2>
+    <div class="small">${esc(d.model||d.device_class||'')}${b?` · <span style="color:${ageColor(b.ts)}">●</span> ${ago(b.ts)}`:''}</div></div></div>
+  ${b?`<div class="card2"><div id="addr" style="font-weight:600;margin-bottom:6px">${b.lat.toFixed(5)}, ${b.lon.toFixed(5)}</div><div class="kv">
+    <div>Quelle</div><div>${b.source==='online'?'iCloud (online)':'Wo-ist-Netz'+(b.role?' · '+(ROLE[b.role]||b.role):'')}</div>
+    <div>Zeit</div><div>${fmt(b.ts)}</div><div>Genauigkeit</div><div>±${Math.round(b.accuracy||0)} m</div>
+    ${d.battery_level!=null?`<div>Akku</div><div>${Math.round(d.battery_level*100)} %${d.battery_status==='Charging'?' ⚡︎':''}</div>`:''}
+    ${fmip?`<div>Status</div><div>${d.reachable?'🟢 erreichbar':'⚪️ nicht erreichbar'}</div>`:''}
+    ${cs&&cs.summary?`<div>Ohrhörer</div><div>${esc(cs.summary)} <span class="small">(geschätzt)</span></div>`:''}
+    </div></div>`:'<div class="empty">Noch kein Standort.</div>'}
+  ${sep.length?`<div class="card2" style="border-color:rgba(255,159,10,.5)">⚠️ Getrennt: ${sep.map(x=>`${ROLE[x.a]||x.a} ↔ ${ROLE[x.b]||x.b} (${km(x.distance||0)})`).join(', ')}</div>`:''}
+  <div class="acts">
+    <button onclick="locateApple('${esc(d.id)}')" ${busy.has(d.id)?'disabled':''}><span class="ic">${busy.has(d.id)?'<span class="spin">⟳</span>':'📍'}</span>${busy.has(d.id)?'Ortet …':'Orten'}</button>
+    <button onclick="playSound('${esc(d.id)}')" ${fmip?'':'disabled title="Nur bei online verbundenen Geräten"'}><span class="ic">🔊</span>Ton</button>
+    ${b?`<a class="btn" target="_blank" rel="noopener" href="https://www.openstreetmap.org/directions?route=%3B${b.lat}%2C${b.lon}"><span class="ic">🧭</span>Route</a>`:'<span></span>'}
+  </div>
+  <div class="seg" style="margin:10px 4px"><button class="${dtab==='parts'?'on':''}" onclick="dtab='parts';renderAppleDetail()">Teile</button><button class="${dtab==='hist'?'on':''}" onclick="dtab='hist';loadAppleHistory()">Verlauf</button><button class="${dtab==='recs'?'on':''}" onclick="dtab='recs';renderAppleDetail()">Aufzeichnungen</button></div>
+  <div id="dl">${dtab==='parts'?partRows(d):dtab==='recs'?recRows(d):rangeChips()+`<div class="stats3"><div class="stat"><b>${hist.length}</b><span>Punkte</span></div><div class="stat"><b>${km(hist.length>1?hist.slice(1).reduce((a,p,i)=>a+hav(hist[i].lat,hist[i].lon,p.lat,p.lon),0):0)}</b><span>Strecke</span></div><div class="stat"><b>${stays.length}</b><span>Aufenthalte</span></div></div>`+histRows()}</div>`;
+  if(b)loadAddr(b.lat,b.lon)}
+function partRows(d){const rows=[];if(d.online&&d.online.ts)rows.push(`<div class="row" onclick="map.flyTo([${d.online.lat},${d.online.lon}],17)"><span>☁️</span><div class="m">iCloud online<div class="sub">${ago(d.online.ts)} · ±${Math.round(d.online.accuracy||0)} m</div></div></div>`);
+  for(const p of d.parts||[]){const l=p.last;rows.push(`<div class="row" ${l?`onclick="map.flyTo([${l.lat},${l.lon}],17)"`:''}><span>${p.role==='case'?'🗃️':p.role==='left'?'🅻':p.role==='right'?'🆁':'📡'}</span><div class="m">${ROLE[p.role]||p.role} · Wo-ist-Netz<div class="sub">${l?ago(l.ts)+' · ±'+(l.accuracy??'?')+' m':'kein Standort'} · ${p.total} Punkte${p.battery?' · '+bat[p.battery]:''}</div></div></div>`)}
+  return rows.join('')||'<div class="empty">Keine Datenquellen verknüpft.</div>'}
+function recRows(d){const act=recs.find(r=>r.active);
+  let out=`<div class="row2" style="margin:6px 6px 10px">${act?`<button class="danger" onclick="stopRec(${act.id})">■ Aufzeichnung stoppen</button>`:`<button class="pri" onclick="startRec('${esc(d.id)}')">● Aufzeichnung starten</button>`}</div>`;
+  if(!recs.length)return out+'<div class="empty">Noch keine Aufzeichnungen.</div>';
+  return out+recs.map(r=>`<div class="row" onclick="openRec(${r.id})"><span>${r.active?'🔴':'🎞️'}</span><div class="m">${esc(r.name)}<div class="sub">${fmt(r.start_ts)}${r.effective_end?' – '+fmt(r.effective_end):' · läuft'} · ${r.points} Punkte</div></div><span class="badge">›</span></div>`).join('')}
+async function loadAppleHistory(){const id=sel.id;dtab='hist';const since=range?Date.now()/1000-range:'';
+  const j=await api(`/api/apple-devices/${encodeURIComponent(id)}/history?since=${since}`).catch(()=>({points:[],stays:[]}));
+  if(!sel||sel.id!==id)return;hist=j.points.map(p=>({...p,role:p.role?(ROLE[p.role]||p.role):(p.source==='online'?'online':null)}));stays=j.stays||[];drawHistory('#0A84FF');renderAppleDetail()}
+async function openRec(id){const j=await api(`/api/sessions/${id}/points`);hist=j.points;stays=j.stays||[];dtab='hist';drawHistory('#FF453A');renderAppleDetail();
+  toast(`🎞️ ${j.session.name}: ${hist.length} Punkte`)}
+async function startRec(id){const h=prompt('Dauer in Stunden (leer = bis zum Stoppen)','');if(h===null)return;
+  try{await api(`/api/apple-devices/${encodeURIComponent(id)}/sessions`,{method:'POST',body:JSON.stringify({source:'both',duration_hours:h?+h.replace(',','.'):null})});toast('🔴 Aufzeichnung läuft');openApple(id)}catch(e){toast('❌ '+e.message)}}
+async function stopRec(sid){await api(`/api/sessions/${sid}/stop`,{method:'POST'});toast('■ Aufzeichnung gestoppt');openApple(sel.id)}
+async function locateApple(id){if(busy.has(id))return;busy.add(id);renderAppleDetail();toast('📍 Gerät wird geortet …',3000);
+  try{const j=await api('/api/apple-devices/refresh',{method:'POST',body:JSON.stringify({id,full:true})});apple=j.devices;appleOnline=j.online||{};
+    toast(j.online_error?'⚠️ iCloud: '+j.online_error:`✅ Aktualisiert${j.new_offline?' · '+j.new_offline+' neue Offline-Standorte':''}`)}
+  catch(e){toast('❌ '+e.message)}finally{busy.delete(id);render();if(sel&&sel.kind==='apple'&&sel.id===id)renderAppleDetail()}}
+async function playSound(id){try{await api(`/api/apple-devices/${encodeURIComponent(id)}/sound`,{method:'POST'});toast('🔊 Ton wird abgespielt')}catch(e){toast('❌ '+e.message)}}
+
+// ── Laden & Live ───────────────────────────────────────────────────────────
+async function refresh(){const b=$('#refbtn');b.disabled=true;b.innerHTML='<span class="spin">⟳</span> <span>lädt …</span>';
+  try{const j=await api('/api/refresh',{method:'POST',body:JSON.stringify({wait:true})});toast(j.error?'⚠️ '+j.error:`✅ ${j.new||0} neue Standorte`)}catch(e){toast('❌ '+e.message)}
+  finally{b.disabled=false;b.innerHTML='⟳ <span>Aktualisieren</span>';loadDevices()}}
+async function loadDevices(){const j=await api('/api/devices');devices=j.devices;render();if(sel&&sel.kind==='item'&&!$('#detail').contains(document.activeElement))renderItemDetail()}
+async function loadApple(){try{const j=await api('/api/apple-devices');apple=j.devices;appleOnline=j.online||{};render();if(sel&&sel.kind==='apple')renderAppleDetail()}catch(e){}}
+function stats(s){const a=s.apple||{};$('#stats').textContent=`${s.stats.total} Standorte · heute ${s.stats.today} · ${a.state==='logged_in'?'Apple ✓':'Apple ✗ – ⚙︎ öffnen'}${s.polling?' · ruft ab …':''}`}
+function live(){if(es)es.close();es=new EventSource('/api/events');es.onopen=()=>$('#st').innerHTML='<span class="live"></span>live';
+  es.addEventListener('status',e=>stats(JSON.parse(e.data)));es.addEventListener('devices',e=>{devices=JSON.parse(e.data).devices;render()});
+  es.addEventListener('device',()=>loadDevices());es.addEventListener('apple_devices',()=>loadApple());
+  es.addEventListener('reports',e=>{const j=JSON.parse(e.data);if(sel&&sel.kind==='item'&&j.device_id===sel.id&&!playT)loadHistory();loadDevices()});
+  es.addEventListener('notification',e=>{const n=JSON.parse(e.data);toast(n.title+' – '+n.body,8000)});
+  es.onerror=()=>{$('#st').innerHTML='<span class="live off"></span>offline';es.close();setTimeout(live,4000)}}
+
+// ── Einrichtung ────────────────────────────────────────────────────────────
+async function openSetup(){$('#setup').style.display='grid';renderApple(await api('/api/apple/status'));
+  api('/api/networks').then(n=>{const g=n.google||{},s=n.samsung||{};$('#netbox').innerHTML=`<label>Weitere Netze</label><div class="small">Google Find Hub: ${g.secrets?'✅ verbunden'+(g.account?' ('+esc(g.account)+')':''):'nicht eingerichtet'}${g.error?' · ⚠️ '+esc(g.error):''} · Samsung SmartThings: ${s.connected?'✅ verbunden':'nicht eingerichtet'}<br>Anmeldung für Google/Samsung in der iOS-App.</div>${g.secrets||s.connected?'<div class="row2"><button onclick="syncNets()">Trackerlisten abgleichen</button></div>':''}`}).catch(()=>{$('#netbox').innerHTML=''})}
+async function syncNets(){for(const n of ['google','samsung'])await api(`/api/${n}/sync`,{method:'POST',body:'{}'}).catch(()=>{});toast('Trackerlisten abgeglichen');loadDevices()}
 function closeSetup(){$('#setup').style.display='none'}
 function renderApple(s){const b=$('#applebox');
   if(s.state==='logged_in'){b.innerHTML=`<label>Apple-Konto</label><div>✅ ${esc(s.account_name||'')} </div><div class="row2"><button class="danger" onclick="appleLogout()">Abmelden</button></div>`;return}
@@ -8893,9 +9349,14 @@ async function sub2fa(){try{renderApple(await api('/api/apple/2fa/submit',{metho
 async function appleLogout(){if(confirm('Apple-Konto abmelden?')){await api('/api/apple/logout',{method:'POST'});openSetup()}}
 async function importKeys(){const f=$('#keyfiles').files;if(!f.length)return;const fd=new FormData();for(const x of f)fd.append('files',x,x.name);
   const r=await fetch('/api/import',{method:'POST',body:fd,credentials:'same-origin'});const j=await r.json();$('#ierr').textContent=(j.added||[]).map(a=>'✅ '+a.name).join(', ')+' '+(j.errors||[]).map(e=>'❌ '+e.file+': '+e.error).join(' ');loadDevices()}
-function exp(t){const r=+$('#range').value;location.href=`/export.${t}?since=${r?Date.now()/1000-r:''}${sel?'&device='+encodeURIComponent(sel):''}`}
-document.addEventListener('keydown',e=>{if(e.target.tagName==='INPUT')return;if(e.key==='r')refresh();if(e.key==='f')fitAll();if(e.key==='Escape')closeTimeline()});
-async function start(){initMap();await loadDevices();fitAll();live();api('/api/status').then(stats)}
+function exp(t){location.href=`/export.${t}?since=${range?Date.now()/1000-range:''}${sel&&sel.kind==='item'?'&device='+encodeURIComponent(sel.id):''}`}
+function toggleSheet(){const s=$('#side');s.classList.toggle('big')}
+document.addEventListener('keydown',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;
+  if(e.key==='r')refresh();if(e.key==='f')fitAll();if(e.key==='Escape'){toggleLayers(false);if(sel)closeDetail()}
+  if(e.key===' '&&hist.length){e.preventDefault();togglePlay()}
+  if((e.key==='ArrowLeft'||e.key==='ArrowRight')&&hist.length){stopPlay();scrub(Math.max(0,Math.min(hist.length-1,+$('#slider').value+(e.key==='ArrowLeft'?-1:1))))}});
+async function start(){await window.leafletReady;if(!window.L){document.getElementById('map').innerHTML='<div class="empty" style="padding-top:40vh">Kartenbibliothek konnte nicht geladen werden.</div>';return}
+  initMap();await Promise.all([loadDevices(),loadApple()]);if(!devices.length&&apple.length)setTab('apple');else fitAll();live();api('/api/status').then(stats)}
 (async()=>{const h=await fetch('/api/health').then(r=>r.json()).catch(()=>({}));if(!h.passkeys)$('#pkbtn').style.display='none';
   if(appMode)return appFlow();try{await api('/api/auth/me');start()}catch(e){showLogin()}})();
 </script></body></html>"""

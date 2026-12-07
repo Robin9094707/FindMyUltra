@@ -4,8 +4,8 @@ Lückenlose Ortung und Standortverlauf für deine **eigenen** AirTags, Apple-Ger
 
 | Teil | Was | Version |
 |---|---|---|
-| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. Seit 1.7 zusätzlich Samsung SmartThings Find und Google Find Hub (Server-Fallback). | 1.9.1 |
-| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. Google Find Hub läuft direkt auf dem iPhone. | 1.9.1 |
+| `server/findmy_ultra.py` | **Eine einzige Python-Datei.** Holt Standortberichte über das Wo-ist-Netzwerk ([FindMy.py](https://github.com/malmeloo/FindMy.py)) und optional die Online-Standorte deiner Apple-Geräte über iCloud ([pyicloud](https://github.com/timlaing/pyicloud)). Speichert alles in SQLite, stellt eine API und eine Web-App bereit und schickt Alarme über **Bark**. Seit 1.7 zusätzlich Samsung SmartThings Find und Google Find Hub (Server-Fallback). | 1.10.0 |
+| `ios/` | **iOS-App** in SwiftUI mit Liquid Glass (iOS 26) und Apple Karten, aufgebaut wie Apples „Wo ist?“. Wird per GitHub-Action als **unsignierte IPA** gebaut und per Sideloading installiert. Google Find Hub läuft direkt auf dem iPhone. | 1.10.0 |
 
 > **Neu in 1.9:** AirTags lassen sich **ohne Mac** direkt aus deinem iCloud-Schlüsselbund holen und mit einem Tipp importieren (nach dem Vorbild von [OpenTagViewer](https://github.com/wanderdev0/OpenTagViewer)). Schlüsseldateien (JSON, plist, OpenTagViewer-ZIP) gehen weiterhin.
 > Es nutzt inoffizielle Apple-Schnittstellen, die sich jederzeit ändern können. Verwende es nur für deine eigenen Geräte.
@@ -155,9 +155,19 @@ Updates sind abwärtskompatibel. Die Datenbank wird beim Start nur ergänzt, vor
 - Angemeldete Geräte siehst du und kannst sie abmelden. Die Anmeldung wird gedrosselt, Passwörter sind mit scrypt gehasht.
 - Die App speichert ihr Token im Schlüsselbund und pinnt selbstsignierte Zertifikate.
 
-### Web-App
+### Web-App (neu in 1.10)
 
-Unter der Server-Adresse findest du Karte, Verlauf mit Zeitleiste, Apple-Login, Import, Passkeys und Export (GPX, CSV, JSON).
+Unter der Server-Adresse (z. B. `http://server:5070`) findest du eine vollwertige Web-Version, **ganz ohne Karten-API-Schlüssel**:
+
+- **Objekte und Geräte** in getrennten Tabs, Suche und Netz-Filter (Apple, Google, Samsung), farbige Alterspunkte wie in der App.
+- **Orten** pro Objekt oder Gerät (auch Google- und Samsung-Tracker), **Ton abspielen** bei iCloud-Geräten, Route und Öffnen in Apple Karten, Google Maps oder OpenStreetMap.
+- **Verlauf** mit Zeiträumen (1 h bis Alles), Strecke, Startpunkt, Zeitleiste zum Abspielen (Tempo wählbar, Pfeiltasten, Leertaste) und Geschwindigkeit zwischen zwei Punkten.
+- **Aufenthalte** als Liste und als Kreise auf der Karte.
+- **Apple-Geräte**: Teile (Links, Rechts, Case), Verlauf aus iCloud und Wo-ist-Netz, Aufzeichnungen starten, stoppen und ansehen.
+- **Kartenstile**: Standard, Dunkel, Satellit, Gelände, automatisch hell/dunkel. Dazu „Mein Standort“.
+- Auf dem Handy als Bottom-Sheet, als Web-App zum Home-Bildschirm hinzufügbar.
+
+Die Kartenkacheln (OpenStreetMap, Esri-Satellitenbilder, OpenTopoMap) und die Kartenbibliothek Leaflet lädt **der Server** und speichert sie in `data/tiles/` bzw. `data/web/` zwischen (höchstens ca. 800 MB, 30 Tage). Der Browser spricht also nur mit deinem Server. Erreicht der Server die Anbieter nicht, lädt der Browser die Kacheln automatisch direkt. Apple-Login, Import, Passkeys und Export (GPX, CSV, JSON) gibt es unter ⚙︎.
 
 ---
 
@@ -259,6 +269,8 @@ Der Server braucht fast nur **ausgehendes HTTPS (TCP 443)**.
 | ausgehend | `github.com`, `codeload.github.com` | 443 | Installation der Python-Pakete (FindMy.py/Anisette-Kompatibilität) |
 | ausgehend | `api.day.app` oder eigener Bark-Server | 443 | Push-Benachrichtigungen |
 | ausgehend | `nominatim.openstreetmap.org` | 443 | Adressen in Mitteilungen (optional) |
+| ausgehend | `tile.openstreetmap.org`, `server.arcgisonline.com`, `a.tile.opentopomap.org`, `b.tile.opentopomap.org`, `c.tile.opentopomap.org` | 443 | Kartenkacheln der Web-App (1.10, ohne API-Schlüssel) |
+| ausgehend | `unpkg.com` oder `cdn.jsdelivr.net` | 443 | einmalig: Kartenbibliothek Leaflet für die Web-App |
 | ausgehend | `pypi.org`, `files.pythonhosted.org` | 443 | Installation und Updates der Pakete |
 | ausgehend | `account.samsung.com`, `*.samsungosp.com` (Auth-Server), `api.smartthings.com`, `client.smartthings.com` | 443 | Samsung SmartThings Find (1.7) |
 | ausgehend | `android.clients.google.com`, `android.googleapis.com`, `spot-pa.googleapis.com`, `firebaseinstallations.googleapis.com`, `fcmregistrations.googleapis.com` | 443 | Google Find Hub, Server-Fallback (1.7) |
@@ -288,6 +300,7 @@ Alle Aufrufe brauchen `Authorization: Bearer <token>` (aus `POST /api/auth/login
 | iCloud | `POST /api/icloud/connect` · `/2fa/sms` · `/2fa/submit` · `/disconnect` |
 | Netze | `GET /api/networks` · Samsung: `POST /api/samsung/login` · `/complete` · `/logout` · `/sync` · `/refresh` · `POST/DELETE /api/samsung/pin` · Google: `POST/DELETE /api/google/secrets` · `POST /api/google/setup` · `/sync` · `/refresh` · `/app-reports` |
 | AirTags aus iCloud | `GET /api/icloud-keys` · `POST /api/icloud-keys/start` (`apple_id`, `password`) · `/answer` (`answer`) · `/import` (`ids`, `names`) · `/cancel` · `/forget` |
+| Web-Karte | `GET /tiles/{osm\|sat\|topo}/{z}/{x}/{y}.png\|jpg` (Kachel-Proxy) · `GET /vendor/leaflet/{datei}` · `GET /api/geocode?lat=&lon=` · `GET /api/apple-devices/{id}/history?since=` |
 | Export | `GET /export.gpx` · `/export.csv` · `/export.json` (`?since=&until=&device=`) |
 
 Geräte-IDs von Apple enthalten `/`, `+` und `=`. Kodiere sie im Pfad (z. B. `%2F`).
@@ -330,5 +343,7 @@ ios/
 | Samsung: keine Standorte, „PIN nötig“ | Samsung-Find-PIN unter Netzwerke → Samsung eintragen. |
 | Google: „Schlüssel noch gesperrt“ | „Schlüssel entsperren“ und die Displaysperre eines Android-Geräts eingeben. |
 | Google-Server-Ortung: Einrichtung schlägt fehl | `python3-venv` installieren, Firewall für `github.com`/`pypi.org` prüfen, dann „Server-Ortung einrichten“. |
+| Google: keine neuen Standorte seit Anfang Dezember 2026 | Google liefert Standorte aus dem Find-Hub-Netz nur noch auf Anfragen, die wie ein Android-Gerät aussehen. Behoben in 1.10.0 (Server und App). Server-Datei und IPA aktualisieren, eine neue Anmeldung ist nicht nötig. |
+| Web-App: Karte grau, „API-Schlüssel benötigt“ | Behoben in 1.10.0. Die Karte nutzt jetzt freie Kacheln über den Server. Firewall: Kachel-Hosts unter [Firewall / Netzwerk](#firewall--netzwerk) freigeben. |
 | Google-Server: „Zugang abgelehnt“ | In der App neu bei Google anmelden und „Zugang an Server übergeben“. |
 | Zugangsdaten vergessen | `server/data/credentials.json` löschen und den Server neu starten. |

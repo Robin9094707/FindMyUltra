@@ -31,6 +31,7 @@ Der Nutzer spricht **Deutsch**. UI-Texte, Fehlermeldungen, Commits und Antworten
 | Bereich | Wichtige Namen |
 |---|---|
 | Einstellungen | `DEFAULT_SETTINGS`, `DEFAULT_ALERTS`, `DEFAULT_LOST`, `DEFAULT_APPLE_SETTINGS` |
+| Web-Karte | `MapTiles` (Kachel- und Leaflet-Proxy), `WEB_HTML` (Objekte/Geräte, Orten, Verlauf, Aufenthalte, Aufzeichnungen) |
 | Datenbank | `Store`, Tabellen `devices` (`category`: `item` oder `apple_device`), `reports`, `online_reports`, `apple_devices`, `recordings`, `notifications`, `polls`, `sessions` (**Login-Sitzungen!**), `kv` |
 | Auth | `Credentials` (`credentials.json`, löschen ⇒ neu erzeugt), TOTP, `WebAuthn` (Passkeys, eigener CBOR-Parser) |
 | Wo-ist-Abruf | `Apple` (Login + 2FA), `Registry` (Schlüssel), `fetch_combined` (bündelt Schlüssel aller Geräte), `index_range`, `run_poll`, `scheduler` (Schnell-Abruf, 24 h, 7 Tage) |
@@ -93,6 +94,9 @@ Navigation im Sheet: `model.sheetPath: [DeviceRoute]` mit den Flags `apple` und 
 
 - **iCloud-Schlüsselabruf braucht einen FindMy.py-Fork** (parawanderer, mit `findmy.keychain`/`findmy.cloudkit`) und `machoadi`. Nie in die Haupt-Umgebung installieren, sonst ändert sich die normale Ortung. Er läuft in `data/icloud-keys/venv` als Hilfsprozess (JSON-Zeilen über stdin/stdout). Zum Aktualisieren die Pins `KEYCHAIN_PIP`/`KEYCHAIN_OTV_COMMIT` mit OpenTagViewers `python/pyproject.toml` abgleichen; geänderte Pins lösen automatisch eine Neuinstallation aus. Im Sitzungs-Proxy sind GitHub-Archive (403) gesperrt, lokal mit geklonten Repos testen. Aus Rechenzentrums-IPs antwortet Apple oft mit 503.
 - **FindMy.py-Fork nie per pip aus dem GitHub-Archiv installieren:** Seine pyproject nennt nur `packages = ["findmy"]`; die Unterpakete kommen nur aus einem git-Klon (setuptools-scm) mit. Aus dem Archiv fehlte `findmy/util` → „cannot import name 'util'“. `KeychainImport._install_findmy` entpackt das Archiv deshalb selbst in die site-packages und prüft den Import.
+
+- **Google Find Hub (seit 01.12.2026):** Google liefert Standorte aus dem Crowdsourcing-Netz nur noch, wenn `requestMetadata.type = ANDROID_DEVICE` ist und `action.locateTracker` leer gesetzt wird (wie die Find-Hub-Web-App). `scope.type` bleibt `SPOT_DEVICE`. Server: eigene `create_location_request` in `GOOGLE_BRIDGE_SOURCE` (Backport von GoogleFindMyTools PR #128), App: `LocationRequest.swift` der Spot-Engine. Nicht auf `SPOT_DEVICE` als Anfragetyp zurückstellen.
+- **Web-Karte ohne API-Schlüssel:** Keine Kachelanbieter mit Schlüsselpflicht (z. B. CARTO, Mapbox, Stadia) einbauen. Kacheln laufen über `MapTiles` (`/tiles/{style}/…`, Cache in `data/tiles/`, eigener User-Agent laut OSM-Richtlinie), Leaflet über `/vendor/leaflet/` (Cache in `data/web/`). `/tiles/` braucht Anmeldung (Cookie), `/vendor/` nicht. Im Browser gibt es einen Rückfall auf die direkten Anbieter-URLs.
 
 ## Fachliche Hinweise
 
