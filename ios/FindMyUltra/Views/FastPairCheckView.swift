@@ -8,9 +8,11 @@ private final class FastPairProbe: NSObject, ObservableObject, CBCentralManagerD
         let peripheral: CBPeripheral
         let model: String
         let signal: Int
+        let name: String?
         var id: UUID { peripheral.identifier }
     }
 
+    @Published var prompt: Candidate?
     private let service = CBUUID(string: "FE2C")
     private let roles = ["1234", "1236", "1238"].map {
         CBUUID(string: "FE2C\($0)-8366-4814-8EB0-01DE32100BEA")
@@ -32,6 +34,7 @@ private final class FastPairProbe: NSObject, ObservableObject, CBCentralManagerD
 
     func scan() {
         stop()
+        prompt = nil
         candidates.removeAll()
         report = nil
         selected = nil
@@ -66,6 +69,7 @@ private final class FastPairProbe: NSObject, ObservableObject, CBCentralManagerD
         stop()
         central?.delegate = nil
         central = nil
+        prompt = nil
         candidates.removeAll()
         selected = nil
         report = nil
@@ -92,7 +96,10 @@ private final class FastPairProbe: NSObject, ObservableObject, CBCentralManagerD
               let data = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
               let bytes = data[service], let model = FastPairModel.decode(bytes),
               !candidates.contains(where: { $0.id == peripheral.identifier }) else { return }
-        candidates.append(Candidate(peripheral: peripheral, model: model, signal: RSSI.intValue))
+        let candidate = Candidate(peripheral: peripheral, model: model, signal: RSSI.intValue,
+                                  name: advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+        candidates.append(candidate)
+        if candidates.count == 1 { prompt = candidate }
     }
 
     func inspect(_ candidate: Candidate) {
@@ -207,6 +214,21 @@ struct FastPairCheckView: View {
     @ObservedObject private var google = GoogleTrackerStore.shared
     @Environment(\.scenePhase) private var phase
 
+    @State private var online = [String: String]()
+    @State private var key = ""
+    @State private var started = false
+
+    private func matches(_ item: FastPairProbe.Candidate) -> [GoogleTrackerSnapshot] {
+        google.trackers.filter { tracker in
+            FastPairModel.canonical(google.catalogModelID(tracker.id) ?? "") == item.model
+        }
+    }
+
+    private func name(_ item: FastPairProbe.Candidate) -> String {
+        let catalog = online[item.model] ?? matches(item).compactMap { google.catalogProduct($0.id) }.first
+        return FastPairModel.label(item.model, catalog: catalog, advertised: item.name)
+    }
+
     var body: some View {
         List {
             Section {
@@ -228,18 +250,25 @@ struct FastPairCheckView: View {
                 Section("Fast Pair in der Nähe") {
                     ForEach(probe.candidates) { item in
                         Button {
-                            probe.inspect(item)
+                            probe.prompt = item
                         } label: {
                             HStack {
                                 VStack(alignment: .leading) {
-                                    Text("Modell " + item.model).monospaced()
-                                    Text("Dienste prüfen").font(.caption)
+                                    Text(name(item)).lineLimit(2)
+                                    Text(item.model).font(.caption.monospaced())
                                 }
                                 Spacer()
                                 if item.signal != 127 { Text("\(item.signal) dBm").foregroundStyle(.secondary) }
                             }
                         }.disabled(probe.busy && probe.selected != nil)
                     }
+                }
+            }
+            Section {
+                DisclosureGroup("Optionaler Google-Modellabruf") {
+                    Text("Nur mit eigenem freigeschaltetem Nearby-API-Zugang. Beim Öffnen einer Gerätekarte wird die Modell-ID an Google gesendet. Kein Google-Passwort eingeben. Der Zugang gilt nur für diese Ansicht.").font(.footnote)
+                    SecureField("Nearby-API-Schlüssel", text: $key)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
                 }
             }
             if let report = probe.report {
@@ -275,10 +304,78 @@ struct FastPairCheckView: View {
                 Text("Eine Modell-ID gilt für eine ganze Baureihe. Sie bestätigt keine Zuordnung zum einzelnen Tracker.")
             }
         }
-        .navigationTitle("Tracker prüfen")
-        .onDisappear { probe.close() }
+        .navigationTitle("Fast Pair")
+        .onAppear {
+            guard !started else { return }
+            started = true
+            probe.scan()
+        }
+        .task {
+            if google.hasCredentials && !google.isRefreshing { await google.refresh(requestLocations: false) }
+        }
+        .sheet(item: $probe.prompt) { item in
+            FastPairCard(title: name(item), model: item.model, signal: item.signal,
+                         count: matches(item).count, signedIn: google.hasCredentials,
+                         fromGoogle: online[item.model] != nil,
+                         clientKey: key, update: { online[item.model] = $0 },
+                         inspect: {
+                             probe.prompt = nil
+                             probe.inspect(item)
+                         })
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .onDisappear { key = ""; probe.close() }
         .onChange(of: phase) { _, value in
             if value == .background { probe.close() }
+        }
+    }
+}
+
+private struct FastPairCard: View {
+    let title: String
+    let model: String
+    let signal: Int
+    let count: Int
+    let signedIn: Bool
+    let fromGoogle: Bool
+    let clientKey: String
+    let update: (String) -> Void
+    let inspect: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var message: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                Image(systemName: "sensor.tag.radiowaves.forward.fill")
+                    .font(.system(size: 44)).foregroundStyle(.teal)
+                    .padding(18).background(.teal.opacity(0.12), in: Circle())
+                Text("Fast Pair in der Nähe").font(.subheadline).foregroundStyle(.secondary)
+                Text(title).font(.title2.bold()).lineLimit(3)
+                Text(model + (signal == 127 ? "" : "  ·  \(signal) dBm")).font(.body.monospaced())
+                if signedIn {
+                    Text("Gleiche Modell-ID im geladenen Konto: \(count)").font(.subheadline)
+                }
+                if fromGoogle { Text("Modell aus Google Nearby").font(.caption) }
+                else if let message { Text(message).font(.caption) }
+                Text("Nur eigene Geräte prüfen. Die Modell-ID identifiziert die Baureihe. Die Prüfung registriert kein Gerät bei Google.")
+                    .foregroundStyle(.secondary).font(.footnote)
+                Button(action: inspect) { Text("Bluetooth-Dienste prüfen").frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                Button("Weitere Geräte anzeigen") { dismiss() }
+            }
+            .multilineTextAlignment(.center).padding(24)
+        }
+        .task(id: model) {
+            guard !clientKey.isEmpty, !fromGoogle else { return }
+            message = "Frage Google Nearby ab …"
+            do {
+                let product = try await ObservedModel.lookup(id: model, clientKey: clientKey)
+                if !Task.isCancelled { update(product) }
+            } catch {
+                if !Task.isCancelled { message = "Onlineabruf nicht verfügbar. Lokale Erkennung bleibt aktiv." }
+            }
         }
     }
 }

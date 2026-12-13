@@ -22,3 +22,25 @@ enum FastPairModel {
         bytes.map { String(format: "%02X", $0) }.joined()
     }
 }
+
+extension FastPairModel {
+    static func canonical(_ input: String) -> String? {
+        let value = input.uppercased()
+        let id = value.hasPrefix("0X") ? String(value.dropFirst(2)) : value
+        guard id.utf8.count == 6, id.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return id
+    }
+
+    static func label(_ id: String, catalog: String?, advertised: String?) -> String {
+        if let catalog, !catalog.isEmpty { return catalog }
+        switch canonical(id) {
+        case "F3B6AC": return "Fresh ’n Rebel"
+        case "3390EA", "B4122F": return "Motorola · XT2445-1"
+        case "8C9712", "97B899": return "Motorola · XT2561-1"
+        default: break
+        }
+        let name = (advertised ?? "").components(separatedBy: .controlCharacters)
+            .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "Fast-Pair-Gerät" : String(name.prefix(60))
+    }
+}
