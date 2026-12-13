@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.10.0"
-    CURRENT_PROJECT_VERSION: "20"
+    MARKETING_VERSION: "1.11.0"
+    CURRENT_PROJECT_VERSION: "21"
     DEVELOPMENT_TEAM: ""
 packages:
   # Google Find Hub direkt auf dem iPhone (Spot-Engine, aus RJ TrackerApp übernommen).
@@ -117,7 +117,7 @@ targets:
         NSLocalNetworkUsageDescription: FindMy Ultra verbindet sich mit deinem Server im lokalen Netzwerk.
         NSLocationWhenInUseUsageDescription: Zeigt deinen eigenen Standort auf der Karte neben deinen Objekten.
         NSLocationAlwaysAndWhenInUseUsageDescription: Optional für Google Find Hub – verschlüsselte Sichtungsmeldungen deiner eigenen Google-Tracker.
-        NSBluetoothAlwaysUsageDescription: Findet deine eigenen Google-Tracker in der Nähe und lässt sie klingeln.
+        NSBluetoothAlwaysUsageDescription: Prüft Fast-Pair-Modelle, findet deine eigenen Google-Tracker in der Nähe und lässt sie klingeln.
         NSNearbyInteractionUsageDescription: Prüft die Nahortung deiner eigenen Tracker.
         CFBundleURLTypes:
           - CFBundleURLName: de.findmyultra.app
