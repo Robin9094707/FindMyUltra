@@ -393,6 +393,13 @@ public struct GoogleReportSnapshot: Identifiable, Equatable {
             }
         }
     }
+    public func catalogModelID(_ id: String) -> String? {
+        guard hasCredentials, let device = Settings.sharedInstance.devicesList?.first(where: {
+            $0.id == id && $0.belongsToCurrentAccount && !$0.isCustomTracker
+        }) else { return nil }
+        return device.fastPairModelID.uppercased()
+    }
+
     public func motorolaModel(_ id: String) -> MotorolaTagModel? {
         #if DEBUG
         if uiTestState && CommandLine.arguments.contains("--ui-test-motorola") && id == "demo-local-tag" { return .firstGeneration }

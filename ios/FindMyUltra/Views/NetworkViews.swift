@@ -177,6 +177,13 @@ struct GoogleNetworkView: View {
             }
 
             localSection
+            Section {
+                NavigationLink { FastPairCheckView() } label: {
+                    Label("Tracker per Bluetooth prüfen", systemImage: "sensor.tag.radiowaves.forward")
+                }
+            } footer: {
+                Text("Prüft Modell und Find-Hub-Dienste. Eine neue Google-Registrierung ist hier noch nicht möglich.")
+            }
             if google.hasCredentials { trackerSection }
             serverSection
 
