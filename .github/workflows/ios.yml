@@ -38,6 +38,12 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Fast Pair decoder tests
+        working-directory: ios
+        run: |
+          xcrun swiftc FindMyUltra/FastPairModel.swift Tests/main.swift -o "$RUNNER_TEMP/model-tests"
+          "$RUNNER_TEMP/model-tests"
+
       - name: XcodeGen installieren
         run: brew install xcodegen
 
