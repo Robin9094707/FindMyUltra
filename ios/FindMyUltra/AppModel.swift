@@ -177,6 +177,15 @@ final class AppModel {
     var isRefreshing = false
 
     // Karte & Verlauf des fokussierten Objekts
+    var rawLocations: Set<String> = []
+
+    func position(_ device: Device) -> Report? {
+        if rawLocations.contains(device.id) || (historyVisible && focusedID == device.id) {
+            return device.last
+        }
+        return device.estimate ?? device.last
+    }
+
     var focusedID: String?
     var historyRange: HistoryRange = .h24
     /// Verlauf erst auf Knopfdruck zeigen – standardmäßig nur der aktuelle Standort.
@@ -581,7 +590,7 @@ final class AppModel {
             historyVisible = false
             historyRange = .h24
         }
-        if let r = device(id)?.last { show(center: r.coordinate, meters: 900) }
+        if let r = device(id).flatMap({ position($0) }) { show(center: r.coordinate, meters: 900) }
         await reloadTrack(id, keepCursor: false)
         if historyVisible { fitTrack() }
     }
@@ -592,7 +601,7 @@ final class AppModel {
         if on {
             if cursor == nil, !track.isEmpty { cursor = track.count - 1 }
             fitTrack()
-        } else if let id = focusedID, let r = device(id)?.last {
+        } else if let id = focusedID, let r = device(id).flatMap({ position($0) }) {
             selectedStayID = nil
             cursor = track.isEmpty ? nil : track.count - 1
             show(center: r.coordinate, meters: 900)
@@ -702,7 +711,7 @@ final class AppModel {
     }
 
     func fitAll() {
-        var coords = mapItems.compactMap(\.last).map(\.coordinate)
+        var coords = mapItems.compactMap { position($0) }.map(\.coordinate)
         coords += mapAppleDevices.compactMap(\.best).map(\.coordinate)
         if let r = region(fitting: coords, padding: 1.6) { show(region: r) }
     }

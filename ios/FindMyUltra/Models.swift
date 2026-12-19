@@ -18,6 +18,7 @@ struct Report: Codable, Identifiable, Hashable {
     let batchId: String?
     let batchSize: Int?
     let late: Int
+    var sampleCount: Int? = nil
     // nur bei Aufzeichnungen von Apple-Geräten
     var source: String? = nil
     var role: String? = nil
@@ -80,6 +81,7 @@ struct Device: Codable, Identifiable, Hashable {
     var total: Int
     var firstTs: Double?
     var last: Report?
+    var estimate: Report? = nil
     var battery: String?
     var sort: Int?
     var category: String?
