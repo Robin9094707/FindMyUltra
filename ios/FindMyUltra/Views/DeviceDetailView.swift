@@ -97,6 +97,7 @@ struct DeviceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header(d)
+                OrganizeBar(key: "item:" + d.id)
                 if let count = d.estimate?.sampleCount, !model.historyVisible {
                     Picker("Standort", selection: Binding(
                         get: { model.rawLocations.contains(d.id) },
@@ -154,6 +155,7 @@ struct DeviceDetailView: View {
                         .font(.body).foregroundStyle(.secondary).lineLimit(1)
                     HStack(spacing: 6) {
                         AgeText(date: r.date).fontWeight(.medium)
+                        SearchSpinner(key: "item:" + d.id)
                         Text("·").foregroundStyle(.secondary)
                         Text("±\(r.accuracy ?? 0) m").foregroundStyle(.secondary)
                         if d.battery != nil {
@@ -163,7 +165,7 @@ struct DeviceDetailView: View {
                     }
                     .font(.subheadline)
                 } else {
-                    Text("Noch kein Standort gefunden").foregroundStyle(.secondary)
+                    HStack { Text("Noch kein Standort gefunden").foregroundStyle(.secondary); SearchSpinner(key: "item:" + d.id) }
                 }
             }
             Spacer()
@@ -227,7 +229,7 @@ struct DeviceDetailView: View {
             Button {
                 Task { await model.locate(d) }
             } label: {
-                ActionTile(title: model.isRefreshing ? "Suche …" : "Orten",
+                ActionTile(title: model.busy("item:" + d.id) ? "Suche …" : "Orten",
                            subtitle: locateSubtitle(d), icon: "location.magnifyingglass", color: .blue)
             }
             .disabled(model.isRefreshing)

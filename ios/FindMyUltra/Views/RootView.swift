@@ -65,6 +65,7 @@ struct FindSheet: View {
                 .padding(.bottom, 4)
             Group {
                 switch model.section {
+                case .home: TrackerHome()
                 case .items: DeviceListView()
                 case .devices: DevicesTabView()
                 case .alerts: NotificationsView()
@@ -91,18 +92,20 @@ struct SectionBar: View {
                         if s == .alerts { model.unreadAlerts = 0 }
                         if model.detent == .peek { model.detent = .medium }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: s.icon)
+                        VStack(spacing: 2) {
+                            Image(systemName: s.icon).font(.body)
                             Text(s.short).lineLimit(1).minimumScaleFactor(0.8)
-                            if s == .alerts && model.unreadAlerts > 0 {
+                            .overlay(alignment: .topTrailing) {
+                              if s == .alerts && model.unreadAlerts > 0 {
                                 Text("\(model.unreadAlerts)")
                                     .font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(.red, in: .capsule).foregroundStyle(.white)
+                                    .background(.red, in: .capsule).foregroundStyle(.white).offset(x: 12, y: -21)
+                              }
                             }
                         }
-                        .font(.footnote.weight(.semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(model.section == s ? Color.primary : Color.secondary)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 5)
                         .frame(maxWidth: .infinity)
                         .background {
                             if model.section == s {

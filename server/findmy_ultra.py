@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -331,7 +331,7 @@ DEFAULT_ALERTS: dict = {
     "new_report": {"enabled": False, "level": "passive", "min_interval_min": 30},
     "movement": {"enabled": False, "distance_m": 250, "window_min": 30, "level": "critical"},
     "guard": {"enabled": False, "lat": None, "lon": None, "radius_m": 120, "level": "critical",
-              "armed_at": None},
+              "armed_at": None, "repeat_minutes": 2, "repeat_sound": True, "persistent": False},
     "zones": {"enabled": False, "level": "timeSensitive"},
     "offline": {"enabled": False, "hours": 12, "level": "active"},
     "battery": {"enabled": True, "level": "active"},
@@ -5081,11 +5081,13 @@ class Notifier:
         log.info("🔔 [%s] %s – %s", level, title, body.replace("\n", " | "))
         if url and device is not None:
             device = {**device, "url": url}
-        ok, err = await self.send_bark(title, body, level, device, lat, lon)
+        ok, err = await self.send_bark(title, body, level, device, lat, lon,
+                                       repeat_sound=(kind != "guard" or not device or
+                                                     device["alerts"]["guard"].get("repeat_sound", True)))
         self.st.store.set_delivery(nid, ok, err)
 
     async def send_bark(self, title: str, body: str, level: str, device: dict | None,
-                        lat: float | None, lon: float | None, force: bool = False) -> tuple[bool, str | None]:
+                        lat: float | None, lon: float | None, force: bool = False, repeat_sound: bool = True) -> tuple[bool, str | None]:
         cfg = self.st.store.settings()
         bark = cfg["bark"]
         if not force:
@@ -5112,7 +5114,8 @@ class Notifier:
                 data["volume"] = max(0, min(10, int(bark.get("critical_volume", 8))))
                 if bark.get("critical_sound"):
                     data["sound"] = bark["critical_sound"]
-                data["call"] = "1"  # wiederholt den Ton (Bark „Anruf“-Modus)
+                if repeat_sound:
+                    data["call"] = "1"  # wiederholt den Ton (Bark „Anruf“-Modus)
             elif bark.get("sound"):
                 data["sound"] = bark["sound"]
             try:
@@ -5170,19 +5173,7 @@ class Alerts:
                              + (f" · Batch ×{len(new)}" if len(new) > 1 else ""),
                         lat=r["lat"], lon=r["lon"])
 
-            # Wache / Diebstahlschutz
-            g = a["guard"]
-            if g.get("enabled") and g.get("lat") is not None:
-                d = haversine(g["lat"], g["lon"], r["lat"], r["lon"])
-                if d > float(g.get("radius_m", 120)) + (r.get("accuracy") or 0) * 0.5:
-                    if t - state.get("guard_last", 0) > 120:
-                        state["guard_last"] = t
-                        changed = True
-                        await self.st.notifier.notify(
-                            device=dev, kind="guard", level=g.get("level", "critical"),
-                            title=f"⚠️ {name} wird bewegt!",
-                            body=f"{fmt_dist(d)} vom gesicherten Ort entfernt ({fmt_time(r['ts'])}, {acc})",
-                            lat=r["lat"], lon=r["lon"])
+            await self.check_guard(dev_id, r, reminder=False)
 
             # Plötzliche Bewegung in kurzer Zeit
             mv = a["movement"]
@@ -5252,6 +5243,59 @@ class Alerts:
                         else "Bitte den Tracker bald aufladen bzw. die Batterie tauschen.")
         if changed:
             self.st.store.update_device(dev_id, state=state)
+
+    async def check_guard(self, did: str, r: dict, reminder: bool) -> None:
+        # Keep a separate cursor so a simultaneous battery update cannot undo an alarm.
+        store = self.st.store
+        dev = store.device_row(did)
+        if not dev:
+            return
+        g = dev["alerts"]["guard"]
+        armed = g.get("armed_at") or 0
+        if not g.get("enabled") or g.get("lat") is None or g.get("lon") is None or r["ts"] < armed:
+            return
+        key = "guard:" + did
+        cursor = store.kv_get(key, {})
+        if cursor.get("armed") != armed:
+            cursor = {"armed": armed}
+        if r["ts"] < cursor.get("ts", 0):
+            return
+        d = haversine(g["lat"], g["lon"], r["lat"], r["lon"])
+        radius = float(g["radius_m"])
+        noise = max(0, r.get("accuracy") or 0) * .5
+        if d <= radius + noise:
+            if d <= radius and cursor.get("last"):
+                store.kv_set(key, {"armed": armed, "ts": r["ts"]})
+            return
+        last = cursor.get("last")
+        interval = int(g.get("repeat_minutes", 2))
+        if reminder and (not g.get("persistent") or not last):
+            return
+        if last and (not interval or now() - last < interval * 60):
+            return
+        store.kv_set(key, {"armed": armed, "ts": r["ts"], "last": now()})
+        title = "Wache · Erinnerung" if reminder else "⚠️ Außerhalb des Schutzbereichs"
+        await self.st.notifier.notify(
+            device=dev, kind="guard", level=g.get("level", "critical"),
+            title=f"{title} · {dev['name']}",
+            body=f"Letzte Sichtung {fmt_time(r['ts'])} · {fmt_dist(d)} vom gesicherten Ort",
+            lat=r["lat"], lon=r["lon"])
+
+    async def guard_reminders(self) -> None:
+        while True:
+            await asyncio.sleep(15)
+            try:
+                for row in self.st.store.db.execute("SELECT id, alerts FROM devices").fetchall():
+                    guard = json.loads(row["alerts"] or "{}").get("guard", {})
+                    if not guard.get("enabled") or not guard.get("persistent"):
+                        continue
+                    point = self.st.store.db.execute(
+                        "SELECT * FROM reports WHERE device_id=? ORDER BY ts DESC,id DESC LIMIT 1",
+                        (row["id"],)).fetchone()
+                    if point:
+                        await self.check_guard(row["id"], dict(point), reminder=True)
+            except Exception:
+                log.exception("Wach-Erinnerung konnte nicht geprüft werden")
 
     async def check_offline(self) -> None:
         for dev in self.st.store.devices():
@@ -8122,6 +8166,50 @@ def build_app(st: State) -> web.Application:
         st.poll_event.set()
         return web.json_response(s)
 
+    async def dashboard(req: web.Request) -> web.Response:
+        body = await req.json() if req.method == "PUT" else None
+        current = st.store.kv_get("dashboard", {"revision": 0, "pins": [], "folders": []})
+        if req.method == "GET":
+            return web.json_response(current, headers={"Cache-Control": "no-store"})
+        if not isinstance(body, dict) or body.get("revision") != current["revision"]:
+            return jerr(409, "Ansicht wurde inzwischen geändert. Bitte erneut versuchen.")
+        def members(values):
+            if (not isinstance(values, list) or len(values) > 1000 or
+                    not all(isinstance(v, str) and v.startswith(("item:", "apple:"))
+                            and 5 < len(v) <= 1024 for v in values)):
+                raise ValueError("Ungültige Tracker-Liste")
+            return list(dict.fromkeys(values))
+        folders = body.get("folders")
+        if not isinstance(folders, list) or len(folders) > 100:
+            return jerr(400, "Maximal 100 Ordner möglich")
+        result = {"revision": current["revision"] + 1, "pins": members(body.get("pins")), "folders": []}
+        seen = set()
+        for folder in folders:
+            if not isinstance(folder, dict):
+                return jerr(400, "Ungültiger Ordner")
+            fid, name = folder.get("id"), folder.get("name")
+            if (not isinstance(fid, str) or not 1 <= len(fid) <= 64 or fid in seen or
+                    not isinstance(name, str) or not 1 <= len(name.strip()) <= 60):
+                return jerr(400, "Bitte einen Ordnernamen mit 1–60 Zeichen angeben.")
+            seen.add(fid)
+            result["folders"].append({"id": fid, "name": name.strip(), "members": members(folder.get("members"))})
+        st.store.kv_set("dashboard", result)
+        st.hub.publish("dashboard", result)
+        return web.json_response(result)
+
+    async def guard_test(req: web.Request) -> web.Response:
+        dev = st.store.device_row(req.match_info["id"])
+        if not dev:
+            return jerr(404, "Tracker nicht gefunden")
+        b = await req.json()
+        level = b.get("level", "critical")
+        if level not in LEVELS:
+            return jerr(400, "Unbekannte Stufe")
+        ok, err = await st.notifier.send_bark(
+            "Wache · Test", f"{dev['name']} · Nur ein Test, kein Bewegungsalarm.", level,
+            dev, None, None, repeat_sound=b.get("repeat_sound") is True)
+        return web.json_response({"ok": ok, "error": err})
+
     async def bark_test(req: web.Request) -> web.Response:
         b = await req.json() if req.can_read_body else {}
         level = b.get("level", "active")
@@ -8233,6 +8321,14 @@ def build_app(st: State) -> web.Application:
         if "alerts" in b:
             alerts = deep_merge(row["alerts"], b["alerts"])
             g = alerts["guard"]
+            if (type(g["repeat_minutes"]) is not int or g["repeat_minutes"] not in (0, 1, 2, 5, 10, 15, 30, 60)
+                    or type(g["persistent"]) is not bool or type(g["repeat_sound"]) is not bool
+                    or g["level"] not in LEVELS or not 1 <= float(g["radius_m"]) <= 100000):
+                return jerr(400, "Ungültige Einstellungen für die Wache")
+            if not g["repeat_minutes"]:
+                g["persistent"] = False
+            if g.get("enabled") and not row["alerts"]["guard"].get("enabled"):
+                g.update(lat=None, lon=None, armed_at=None)
             if b["alerts"].get("guard", {}).get("enabled") and g.get("lat") is None:
                 last = st.store.device_public(did).get("last")
                 if not last:
@@ -8896,6 +8992,9 @@ def build_app(st: State) -> web.Application:
     r.add_delete("/api/chatgpt", mcp_revoke)
     r.add_get("/api/settings", get_settings)
     r.add_put("/api/settings", put_settings)
+    r.add_get("/api/dashboard", dashboard)
+    r.add_put("/api/dashboard", dashboard)
+    r.add_post("/api/devices/{id}/guard-test", guard_test)
     r.add_post("/api/bark/test", bark_test)
     r.add_get("/api/notifications", notifications)
     r.add_delete("/api/notifications", notifications_clear)
@@ -9533,6 +9632,7 @@ async def amain(args: argparse.Namespace) -> None:
         tasks.append(asyncio.create_task(st.samsung.loop()))
         tasks.append(asyncio.create_task(st.google.loop()))
 
+    tasks.append(asyncio.create_task(st.alerts.guard_reminders()))
     app = build_app(st)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
