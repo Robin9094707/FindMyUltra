@@ -3,7 +3,7 @@ import SwiftUI
 /// „Wo war das Objekt wie lange?“ – Aufenthalte & häufige Orte.
 struct StaysCard: View {
     @Environment(AppModel.self) private var model
-    @State private var showAll = false
+    @State private var page = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -33,17 +33,24 @@ struct StaysCard: View {
                 }
 
                 Text("Verlauf").font(.footnote.bold()).foregroundStyle(.secondary).padding(.top, 4)
-                let list = Array(model.stays.reversed())
-                ForEach(showAll ? list : Array(list.prefix(8))) { st in
+                let last = max(0, (model.stays.count - 1) / 12)
+                let end = max(0, model.stays.count - min(page, last) * 12)
+                let list = Array(model.stays[max(0, end - 12)..<end].reversed())
+                ForEach(list) { st in
                     Button { model.select(stay: st) } label: {
                         StayRow(stay: st, selected: st.id == model.selectedStayID,
                                 visits: model.places.first { $0.id == st.placeId }?.visits ?? 1)
                     }
                     .buttonStyle(PressableStyle())
                 }
-                if list.count > 8 && !showAll {
-                    Button("Alle \(list.count) Aufenthalte anzeigen") { Haptics.light(); showAll = true }
-                        .buttonStyle(.glass)
+                if last > 0 {
+                    HStack {
+                        Button("Neuer") { page = max(0, min(page, last) - 1) }.disabled(page == 0)
+                        Spacer()
+                        Text("\(min(page, last) + 1) / \(last + 1)").font(.caption)
+                        Spacer()
+                        Button("Älter") { page = min(last, page + 1) }.disabled(page >= last)
+                    }.buttonStyle(.glass)
                 }
             }
         }

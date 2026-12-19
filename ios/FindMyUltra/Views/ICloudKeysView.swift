@@ -12,6 +12,7 @@ struct ICloudKeysView: View {
     @State private var password = ""
     @State private var code = ""
     @State private var passcode = ""
+    @State private var info: KeychainCandidate?
     @State private var selected: Set<String> = []
     @State private var names: [String: String] = [:]
     @State private var busy = false
@@ -34,6 +35,13 @@ struct ICloudKeysView: View {
             }
             if let message {
                 Section { Text(message).font(.footnote) }
+            }
+        }
+        .sheet(item: $info) { item in
+            NavigationStack {
+                AccessoryInfo(item: item).toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Fertig") { info = nil } }
+                }
             }
         }
         .navigationTitle("AirTags aus iCloud")
@@ -325,7 +333,12 @@ struct ICloudKeysView: View {
                                        description: Text("In diesem Konto wurden keine eigenen AirTags oder Zubehörteile mit Schlüsseln gefunden."))
             }
             ForEach(cands) { c in
-                candidateRow(c)
+                HStack {
+                    candidateRow(c)
+                    Button { info = c } label: {
+                        Image(systemName: "info.circle").foregroundStyle(.blue)
+                    }.buttonStyle(.borderless).frame(width: 38).accessibilityLabel("Details zu " + c.title)
+                }
             }
         } header: {
             HStack {
@@ -354,24 +367,14 @@ struct ICloudKeysView: View {
             }
         }
 
-        let skipped = s.skipped ?? []
-        if !skipped.isEmpty || (s.undecryptable ?? 0) > 0 {
-            Section {
-                DisclosureGroup("Übersprungen (\(skipped.count + (s.undecryptable ?? 0)))") {
-                    ForEach(Array(skipped.enumerated()), id: \.offset) { _, k in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(k.reason ?? "–").font(.footnote)
-                            if let b = k.beaconId { Text(b).font(.caption2.monospaced()).foregroundStyle(.secondary) }
-                        }
-                    }
-                    if let u = s.undecryptable, u > 0 {
-                        Text("\(u) Einträge ließen sich nicht entschlüsseln (z. B. Einträge anderer Personen).")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-            } footer: {
-                Text("Eigene iPhones, Macs usw. haben keinen privaten Schlüssel und werden über „Geräte“ (iCloud-Online-Ortung) angezeigt.")
+        Section {
+            NavigationLink { CloudDiagnostics(status: s) } label: {
+                Label("Importdetails", systemImage: "list.bullet.clipboard")
             }
+            LabeledContent("Übersprungene Objekte", value: String(s.skipped?.count ?? 0))
+            LabeledContent("Ohne Zuordnung", value: String(s.undecryptable ?? 0))
+        } footer: {
+            Text("Datensätze ohne Zuordnung können mehrfach zu einem Objekt gehören.")
         }
 
         Section {

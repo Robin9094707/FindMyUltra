@@ -12,8 +12,7 @@ struct DeviceDetailView: View {
     @State private var cursorAddress: String?
     @State private var sheet: SheetKind?
     @State private var confirmDelete = false
-    @State private var showAllRows = false
-    @State private var gpxURL: URL?
+    @State private var historyPage = 0
 
     enum SheetKind: String, Identifiable { case lost, alerts, edit; var id: String { rawValue } }
 
@@ -31,11 +30,8 @@ struct DeviceDetailView: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .task(id: deviceID) { await model.focus(deviceID) }
-        .onChange(of: model.historyRange) { _, _ in
-            Task {
-                await model.reloadTrack(deviceID, keepCursor: false)
-                if model.historyVisible { model.fitTrack() }
-            }
+        .onChange(of: model.historyVisible) { _, visible in
+            if !visible { playing = false }
         }
         .task(id: current) {
             address = nil
@@ -44,24 +40,29 @@ struct DeviceDetailView: View {
                 if !Task.isCancelled { address = value }
             }
         }
-        .task(id: model.cursorReport?.id) {
+        .task(id: model.historyVisible ? model.cursorReport?.id : nil) {
             cursorAddress = nil
             guard let r = model.cursorReport else { return }
             try? await Task.sleep(for: .milliseconds(300))
-            if !Task.isCancelled { cursorAddress = await model.address(for: r) }
+            guard !Task.isCancelled, model.historyVisible else { return }
+            let value = await model.address(for: r)
+            if !Task.isCancelled { cursorAddress = value }
         }
         .task(id: playing) {
             guard playing else { return }
             if (model.cursor ?? 0) >= model.track.count - 1 { model.cursor = 0 }
             while playing && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, model.historyVisible else { break }
                 let c = model.cursor ?? 0
                 if c >= model.track.count - 1 { playing = false; Haptics.success(); break }
                 model.cursor = c + 1
                 Haptics.selection()
             }
         }
-        .onChange(of: model.track) { _, _ in writeGPX() }
+        .onChange(of: model.trackVersion) { _, _ in
+            historyPage = min(historyPage, max(0, (model.track.count - 1) / 48))
+        }
         .sheet(item: $sheet) { s in
             if let d = device {
                 NavigationStack {
@@ -185,8 +186,8 @@ struct DeviceDetailView: View {
                     Haptics.light()
                     Task { try? await model.patchDevice(deviceID, ["enabled": !d.enabled]) }
                 } label: { Label(d.enabled ? "Abruf pausieren" : "Abruf fortsetzen", systemImage: d.enabled ? "pause.circle" : "play.circle") }
-                if let gpxURL {
-                    ShareLink(item: gpxURL) { Label("Verlauf exportieren (GPX)", systemImage: "square.and.arrow.up") }
+                if !model.track.isEmpty {
+                    ShareLink(item: HistoryFile(name: d.name, reports: model.track), preview: SharePreview("Standortverlauf.gpx")) { Label("Verlauf exportieren (GPX)", systemImage: "square.and.arrow.up") }
                 }
             } label: {
                 Image(systemName: "ellipsis").font(.body.weight(.semibold)).frame(width: 40, height: 40)
@@ -287,7 +288,7 @@ struct DeviceDetailView: View {
                     .background(d.tint.gradient, in: .circle)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Standortverlauf einblenden").font(.headline).foregroundStyle(.primary)
-                    Text(model.track.isEmpty
+                    Text(model.loadingTrack ? "Verlauf wird geladen …" : model.track.isEmpty
                          ? "Letzte \(model.historyRange.label) · keine Punkte"
                          : "Letzte \(model.historyRange.label) · \(model.track.count) Punkte\(model.stays.isEmpty ? "" : " · \(model.stays.count) Aufenthalte")")
                         .font(.subheadline).foregroundStyle(.secondary)
@@ -309,6 +310,7 @@ struct DeviceDetailView: View {
             HStack {
                 Label("Standortverlauf", systemImage: "clock.arrow.circlepath").font(.headline)
                 Spacer()
+                if model.loadingTrack { ProgressView().controlSize(.small) }
                 Text("\(count) Punkte").font(.subheadline).foregroundStyle(.secondary)
                 Button { model.setHistoryVisible(false) } label: {
                     Image(systemName: "chevron.up").font(.footnote.bold()).frame(width: 30, height: 30)
@@ -322,7 +324,11 @@ struct DeviceDetailView: View {
                     ForEach(HistoryRange.allCases) { r in
                         Button {
                             Haptics.selection()
+                            guard model.historyRange != r else { return }
+                            playing = false
+                            historyPage = 0
                             model.historyRange = r
+                            Task { await model.reloadTrack(deviceID, keepCursor: false) }
                         } label: {
                             Text(r.label)
                                 .font(.subheadline.weight(.semibold))
@@ -333,6 +339,14 @@ struct DeviceDetailView: View {
                         .buttonStyle(.plain)
                     }
                 }
+            }
+            if let error = model.trackError {
+                Text(error).font(.footnote).foregroundStyle(.secondary)
+                Button("Erneut laden") { Task { await model.reloadTrack(deviceID, keepCursor: false) } }
+            }
+            if count > 110 {
+                Text("Karte vereinfacht · Alle geladenen Punkte sind über Zeitregler, Liste und GPX verfügbar.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if count > 1 {
                 densityStrip(d).frame(height: 22)
@@ -391,7 +405,7 @@ struct DeviceDetailView: View {
     }
 
     private func densityStrip(_ d: Device) -> some View {
-        let t = model.track
+        let t = model.track.sampled(limit: 440)
         let first = t.first?.ts ?? 0
         let span = max((t.last?.ts ?? 1) - first, 1)
         let cur = model.cursorReport?.ts
@@ -412,8 +426,9 @@ struct DeviceDetailView: View {
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                guard geo.size.width > 0 else { return }
                 let target = first + Double(min(max(v.location.x / geo.size.width, 0), 1)) * span
-                if let i = t.firstIndex(where: { $0.ts >= target }), i != model.cursor {
+                if let i = model.track.indexAtOrAfter(target), i != model.cursor {
                     model.cursor = i
                     Haptics.selection()
                 }
@@ -472,10 +487,10 @@ struct DeviceDetailView: View {
     }
 
     private func pointList(_ d: Device) -> some View {
-        let rows = Array(model.track.enumerated().reversed())
-        let shown = showAllRows ? rows : Array(rows.prefix(120))
+        let shown = model.track.page(historyPage)
         let groups = Dictionary(grouping: shown) { Calendar.current.startOfDay(for: $0.element.date) }
         return GlassSection(title: "Alle Punkte", systemImage: "list.bullet") {
+            HistoryPager(count: model.track.count, page: $historyPage)
             ForEach(groups.keys.sorted(by: >), id: \.self) { day in
                 Text(day.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "de_DE"))))
                     .font(.footnote.bold()).foregroundStyle(.secondary).padding(.top, 6)
@@ -499,12 +514,10 @@ struct DeviceDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
-            if !showAllRows && rows.count > 120 {
-                Button("Alle \(rows.count) Punkte anzeigen") { Haptics.light(); showAllRows = true }.buttonStyle(.glass)
-            }
-            if rows.isEmpty {
+            if shown.isEmpty && !model.loadingTrack {
                 Text("Keine Punkte.").foregroundStyle(.secondary)
             }
+
         }
     }
 
@@ -533,20 +546,7 @@ struct DeviceDetailView: View {
         }
     }
 
-    private func writeGPX() {
-        let reports = model.track
-        guard !reports.isEmpty, let d = device else { gpxURL = nil; return }
-        let iso = ISO8601DateFormatter()
-        var s = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"FindMy Ultra\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n<trk><name>\(d.name.replacingOccurrences(of: "<", with: ""))</name><trkseg>\n"
-        for r in reports {
-            s += "<trkpt lat=\"\(r.lat)\" lon=\"\(r.lon)\"><time>\(iso.string(from: r.date))</time><hdop>\(r.accuracy ?? 0)</hdop></trkpt>\n"
-        }
-        s += "</trkseg></trk></gpx>\n"
-        let safe = d.name.components(separatedBy: CharacterSet.alphanumerics.inverted).joined(separator: "_")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe.isEmpty ? "verlauf" : safe).gpx")
-        try? s.write(to: url, atomically: true, encoding: .utf8)
-        gpxURL = url
-    }
+
 }
 
 // MARK: - Bearbeiten

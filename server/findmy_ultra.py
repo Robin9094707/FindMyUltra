@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -4327,6 +4327,31 @@ def b64plist(d):
     return base64.b64encode(plistlib.dumps(naive(d), fmt=plistlib.FMT_BINARY)).decode() if d else None
 
 
+class SummaryCounts(logging.Handler):
+    """The pinned exporter publishes only aggregate reasons for unreadable rows."""
+    def __init__(self):
+        super().__init__()
+        self.buckets = {}
+
+    def emit(self, record):
+        if record.msg != "%d record(s) in the zone did not decrypt: %s":
+            return
+        try:
+            total, summary = record.args
+            buckets = {}
+            for pair in summary.split(", "):
+                key, n = pair.rsplit(" x", 1)
+                category = {"no key held": "missing", "would not decrypt": "failed",
+                            "<untyped>": "untyped"}.get(key, "other")
+                if not n.isdecimal() or len(n) > 9:
+                    return
+                buckets[category] = buckets.get(category, 0) + int(n)
+            if sum(buckets.values()) == total:
+                self.buckets = buckets
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+
 async def main():
     first = await read() or {}
     from exporter import icloud
@@ -4433,7 +4458,13 @@ async def main():
             send(t="status", text="Schlüsselbund wird entsperrt …")
             await icloud.unlock(client, chosen, ask_pass, rejected)
             send(t="status", text="Entsperrt – AirTags werden aus iCloud gelesen und entschlüsselt …")
-            fetched = await icloud.fetch(client)
+            counts = SummaryCounts()
+            log = logging.getLogger(icloud.__name__)
+            log.addHandler(counts)
+            try:
+                fetched = await icloud.fetch(client)
+            finally:
+                log.removeHandler(counts)
         cands = []
         for c in fetched.candidates:
             cands.append({"beacon_id": c.beacon_id, "name": c.name, "emoji": c.emoji, "hardware": c.hardware,
@@ -4443,7 +4474,7 @@ async def main():
                           "alignment": b64plist(c.key_alignment_record)})
         send(t="result", candidates=cands,
              skipped=[{"beacon_id": s.beacon_id, "reason": s.reason} for s in fetched.skipped],
-             undecryptable=fetched.undecryptable)
+             undecryptable=fetched.undecryptable, breakdown=counts.buckets)
     except InvalidCredentialsError as e:
         send(t="error", kind="credentials", text=f"Apple-ID, Passwort oder Code abgelehnt: {e}")
     except RecoveryError as e:
@@ -4501,6 +4532,7 @@ class KeychainImport:
         self.candidates: list[dict] = []
         self.skipped: list[dict] = []
         self.undecryptable = 0
+        self.breakdown = {}
         self.result_at: float | None = None
         self.imported: list[dict] = []
         self.log_tail: list[str] = []
@@ -4539,7 +4571,7 @@ class KeychainImport:
             "demo": bool(self.st.args.demo),
             "saved_apple_id": saved_user, "saved_password": bool(getattr(acc, "_password", None)),
             "candidates": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.candidates],
-            "skipped": self.skipped, "undecryptable": self.undecryptable,
+            "skipped": self.skipped, "undecryptable": self.undecryptable, "breakdown": self.breakdown,
             "imported": self.imported, "expires_at": (self.result_at + self.RESULT_TTL) if self.result_at else None,
         }
 
@@ -4755,7 +4787,9 @@ class KeychainImport:
                 acc = FindMyAccessory.from_plist(owned, align, name=c.get("name"))
                 did = accessory_id(acc)
             except Exception as e:  # noqa: BLE001
-                self.skipped.append({"beacon_id": c.get("beacon_id"), "reason": f"nicht lesbar: {e}"})
+                self.skipped.append({"beacon_id": c.get("beacon_id"), "reason": "Format nicht unterstützt",
+                                     "name": c.get("name"), "hardware": c.get("hardware"),
+                                     "model": c.get("model"), "paired_at": c.get("paired_at")})
                 continue
             row = self.st.store.device_row(did)
             cands.append({
@@ -4767,6 +4801,7 @@ class KeychainImport:
                 "_owned": owned, "_align": align})
         cands.sort(key=lambda x: (x["already"], (x["name"] or "~").lower()))
         self.skipped += msg.get("skipped") or []
+        self.breakdown = msg.get("breakdown") or {}
         self._set(state="ready", candidates=cands, need=None, text=None,
                   undecryptable=int(msg.get("undecryptable") or 0), result_at=now())
 
@@ -4856,6 +4891,7 @@ class KeychainImport:
                           "existing_category": row.get("category", "item") if row else None,
                           "_owned": b"", "_align": None})
         self._set(state="ready", candidates=cands, need=None, text=None, result_at=now(),
+                  undecryptable=12, breakdown={"missing": 8, "other": 4},
                   skipped=[{"beacon_id": "DEMO-IPHONE", "reason": "hat keinen privaten Schlüssel – eines deiner eigenen Geräte (iPhone17,1)"}])
 
     async def cancel_soft(self) -> None:
@@ -4928,11 +4964,18 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
     def start(p: dict) -> dict:
         return {"pts": [p], "lat": p["lat"], "lon": p["lon"], "outliers": 0, "next_ts": None}
 
-    queue = list(pts)
-    i = 0
-    while i < len(queue):
-        p = queue[i]
-        i += 1
+    # Refit robustly at geometric intervals during long visits. The final center
+    # always includes all points. Short visits preserve the original behavior.
+    def refit(c: dict, final: bool = False) -> None:
+        count = len(c["pts"])
+        if final or count <= 32 or count >= c.get("next_fit", 33):
+            c["lat"], c["lon"] = _weighted_center(c["pts"])
+            c["next_fit"] = count + max(1, count // 4)
+
+    from collections import deque
+    queue = deque(pts)
+    while queue:
+        p = queue.popleft()
         weak = float(p.get("accuracy") or 0) > max_acc
         if cur is None:
             if not weak:
@@ -4948,7 +4991,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
                 cur["outliers"] += len([x for x in pending if float(x.get("accuracy") or 0) <= max_acc])
                 pending = []
             cur["pts"].append(p)
-            cur["lat"], cur["lon"] = _weighted_center(cur["pts"])
+            refit(cur)
             continue
         if weak:
             continue  # ungenauer Bericht außerhalb: ignorieren
@@ -4958,7 +5001,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
             cur["next_ts"] = pending[0]["ts"]
             close()
             # Ausstehende Berichte neu auswerten – sie können einen neuen Aufenthalt bilden
-            queue[i:i] = pending
+            queue.extendleft(reversed(pending))
             pending = []
     if cur is not None:
         if pending:
@@ -4968,6 +5011,8 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
     # Zusammenfassen: gleicher Ort, kurze Lücke
     merged: list[dict] = []
     for c in clusters:
+        if len(c["pts"]) > 32:
+            refit(c, final=True)
         if merged:
             m = merged[-1]
             gap = c["pts"][0]["ts"] - m["pts"][-1]["ts"]
@@ -4975,7 +5020,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
                 m["pts"] += c["pts"]
                 m["outliers"] += c["outliers"]
                 m["next_ts"] = c["next_ts"]
-                m["lat"], m["lon"] = _weighted_center(m["pts"])
+                refit(m)
                 continue
         merged.append(c)
 
@@ -4986,6 +5031,8 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
         dur = cp[-1]["ts"] - cp[0]["ts"]
         if len(cp) < min_pts or dur < min_dur:
             continue
+        if len(cp) > 32:
+            refit(c, final=True)
         d = sorted(haversine(c["lat"], c["lon"], p["lat"], p["lon"]) for p in cp)
         spread = d[min(len(d) - 1, int(len(d) * 0.9))]
         accs = sorted(float(p.get("accuracy") or 0) for p in cp)
@@ -5002,11 +5049,24 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
 
     # Häufige Orte
     places: list[dict] = []
+    # Earth-centered cells avoid scanning every visited place and work at ±180°.
+    cells = {}
+    def cell(st):
+        a, b = math.radians(st["lat"]), math.radians(st["lon"])
+        scale = 6371000 / max(radius, 1)
+        return tuple(math.floor(scale * value) for value in
+                     (math.cos(a)*math.cos(b), math.cos(a)*math.sin(b), math.sin(a)))
+
     for st in sorted(stays, key=lambda x: -x["duration"]):
-        pl = next((p for p in places if haversine(p["lat"], p["lon"], st["lat"], st["lon"]) <= radius), None)
+        x, y, z = cell(st)
+        nearby = (i for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                  for i in cells.get((x+dx, y+dy, z+dz), ()))
+        pl = next((places[i] for i in sorted(nearby)
+                   if haversine(places[i]["lat"], places[i]["lon"], st["lat"], st["lon"]) <= radius), None)
         if pl is None:
             pl = {"id": f"p{len(places) + 1}", "lat": st["lat"], "lon": st["lon"], "visits": 0,
                   "total_duration": 0.0, "last_seen": 0.0, "radius": st["radius"]}
+            cells.setdefault((x, y, z), []).append(len(places))
             places.append(pl)
         pl["visits"] += 1
         pl["total_duration"] += st["duration"]
@@ -7260,6 +7320,10 @@ def token_from(req: web.Request) -> str | None:
     return req.cookies.get("fmu_token") or req.query.get("token")
 
 
+def json_bytes(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def jerr(status: int, msg: str, **extra: Any) -> web.Response:
     return web.json_response({"ok": False, "error": msg, **extra}, status=status)
 
@@ -8369,8 +8433,10 @@ def build_app(st: State) -> web.Application:
 
     async def device_reports(req: web.Request) -> web.Response:
         q = req.query
-        return web.json_response({"reports": st.store.reports(
-            _f(q.get("since")), _f(q.get("until")), req.match_info["id"], int(q.get("limit", 50000)))})
+        rows = st.store.reports(_f(q.get("since")), _f(q.get("until")), req.match_info["id"],
+                                max(1, min(int(q.get("limit", 50000)), 200000)))
+        return web.Response(body=await asyncio.to_thread(json_bytes, {"reports": rows}),
+                            content_type="application/json")
 
     # --- Apple-Geräte -----------------------------------------------------------------
     def apple_list() -> dict:
@@ -8628,7 +8694,9 @@ def build_app(st: State) -> web.Application:
         se = {"apple_id": aid, "source": "both", "start_ts": _f(req.query.get("since")) or 0,
               "effective_end": _f(req.query.get("until"))}
         pts = session_points(st, se)
-        return web.json_response({"points": pts, **compute_stays(pts, dict(st.store.settings().get("stays", {})))})
+        summary = await asyncio.to_thread(compute_stays, pts, dict(st.store.settings().get("stays", {})))
+        return web.Response(body=await asyncio.to_thread(json_bytes, {"points": pts, **summary}),
+                            content_type="application/json")
 
     async def session_points_route(req: web.Request) -> web.Response:
         se = st.store.recording(int(req.match_info["sid"]))
@@ -8698,7 +8766,7 @@ def build_app(st: State) -> web.Application:
             if q.get(k) not in (None, ""):
                 cfg[k] = float(q[k])
         rows = st.store.reports(_f(q.get("since")), _f(q.get("until")), req.match_info["id"], 100000)
-        return web.json_response(compute_stays(rows, cfg))
+        return web.json_response(await asyncio.to_thread(compute_stays, rows, cfg))
 
     async def device_export_keys(req: web.Request) -> web.Response:
         t = st.registry.tracked.get(req.match_info["id"])

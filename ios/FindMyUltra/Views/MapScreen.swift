@@ -52,15 +52,20 @@ struct MapScreen: View {
 
     private var focused: Device? { model.focusedID.flatMap { model.device($0) } }
 
-    /// Für die Karte ausgedünnte Verlaufspunkte (max. ~600), Auswahl bleibt immer enthalten.
     private var dots: [(index: Int, report: Report)] {
         let t = model.track
-        guard !t.isEmpty else { return [] }
-        let step = max(1, t.count / 600)
-        var idx = Set(stride(from: 0, to: t.count, by: step))
-        idx.insert(t.count - 1)
-        if let c = model.cursor, t.indices.contains(c) { idx.insert(c) }
-        return idx.sorted().filter { t.indices.contains($0) }.map { ($0, t[$0]) }
+        var indices = t.displayIndices(limit: model.circleMode == .all ? 55 : 110)
+        if let c = model.cursor, t.indices.contains(c), !indices.contains(c) { indices.append(c) }
+        return indices.map { ($0, t[$0]) }
+    }
+
+    private var visibleStays: [Stay] {
+        let stays = model.stays
+        guard stays.count > 50 else { return stays }
+        var result = Array(stays.suffix(50))
+        if let id = model.selectedStayID, !result.contains(where: { $0.id == id }),
+           let selected = stays.first(where: { $0.id == id }) { result.append(selected) }
+        return result
     }
 
     var body: some View {
@@ -95,7 +100,8 @@ struct MapScreen: View {
                 LocationPermission.request()
                 fitIfNeeded()
             }
-            .onChange(of: model.devices) { _, _ in fitIfNeeded() }
+            .onChange(of: model.devices.count) { _, _ in fitIfNeeded() }
+            .onChange(of: model.appleDevices.count) { _, _ in fitIfNeeded() }
             .onChange(of: model.section) { _, s in
                 // Geräte-Tab: Apple-Geräte sofort in den Blick nehmen
                 if s == .devices, model.sheetPath.isEmpty {
@@ -105,11 +111,17 @@ struct MapScreen: View {
             }
             .onChange(of: model.cameraTick) { _, _ in
                 if let r = model.cameraRegion {
-                    withAnimation(.smooth(duration: 0.75)) { position = .region(r) }
+                    let duration = model.historyVisible ? 0.21 : 0.4
+                    withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .smooth(duration: duration)) {
+                        position = .region(r)
+                    }
                 }
             }
-            .onChange(of: model.cursor) { _, _ in
-                guard model.historyVisible, model.followCursor, let r = model.cursorReport else { return }
+            .task(id: model.cursor) {
+                guard model.historyVisible, model.followCursor, !model.loadingTrack,
+                      let r = model.cursorReport else { return }
+                try? await Task.sleep(for: .milliseconds(85))
+                guard !Task.isCancelled, model.historyVisible, model.followCursor else { return }
                 model.show(center: r.coordinate, meters: max(500, Double(r.accuracy ?? 0) * 8))
             }
             .onChange(of: model.detent) { _, _ in Haptics.light() }
@@ -151,7 +163,7 @@ struct MapScreen: View {
             if let tint = model.trackTint, model.historyVisible {
                 // Aufenthalte (gelb)
                 if model.showStays {
-                    ForEach(model.stays) { st in
+                    ForEach(visibleStays) { st in
                         MapCircle(center: st.coordinate, radius: st.radius)
                             .foregroundStyle(Color.yellow.opacity(st.id == model.selectedStayID ? 0.32 : 0.2))
                             .stroke(Color.yellow, lineWidth: st.id == model.selectedStayID ? 3 : 2)
@@ -172,7 +184,7 @@ struct MapScreen: View {
                 }
                 // Spur
                 if model.track.count > 1 {
-                    MapPolyline(coordinates: model.track.map(\.coordinate))
+                    MapPolyline(coordinates: model.track.sampled(limit: 1600).map(\.coordinate))
                         .stroke(tint.opacity(0.7), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                 }
                 // Punkte (antippbar)
@@ -187,7 +199,7 @@ struct MapScreen: View {
                 }
                 // Aufenthalts-Etiketten (antippbar)
                 if model.showStays {
-                    ForEach(model.stays) { st in
+                    ForEach(visibleStays) { st in
                         Annotation("", coordinate: st.coordinate, anchor: .center) {
                             StayLabel(stay: st, selected: st.id == model.selectedStayID)
                         }
@@ -333,7 +345,7 @@ struct MapScreen: View {
     }
 
     private func fitIfNeeded() {
-        guard !fitted, model.sheetPath.isEmpty, !pins.isEmpty else { return }
+        guard !fitted, model.sheetPath.isEmpty, !pins.isEmpty || !applePins.isEmpty else { return }
         fitted = true
         model.fitAll()
     }
