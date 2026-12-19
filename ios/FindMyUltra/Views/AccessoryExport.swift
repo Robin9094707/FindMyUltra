@@ -45,8 +45,9 @@ struct AccessoryExport: View {
                       defaultFilename: "FindMy-\(device.id.prefix(8))") { result in
             document = nil
             if case .failure(let error) = result { failure = error.localizedDescription }
-        } onCancellation: {
-            document = nil
+        }
+        .onChange(of: present) { _, visible in
+            if !visible { document = nil }
         }
         .alert("Export fehlgeschlagen", isPresented: Binding(
             get: { failure != nil }, set: { if !$0 { failure = nil } })) {
