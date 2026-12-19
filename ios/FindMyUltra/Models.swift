@@ -39,6 +39,9 @@ struct NewReportAlert: Codable, Hashable { var enabled: Bool; var level: String;
 struct MovementAlert: Codable, Hashable { var enabled: Bool; var distanceM: Double; var windowMin: Double; var level: String }
 struct GuardAlert: Codable, Hashable {
     var enabled: Bool; var lat: Double?; var lon: Double?; var radiusM: Double; var level: String; var armedAt: Double?
+    var repeatMinutes: Int? = nil
+    var repeatSound: Bool? = nil
+    var persistent: Bool? = nil
 }
 struct ZoneAlert: Codable, Hashable { var enabled: Bool; var level: String }
 struct OfflineAlert: Codable, Hashable { var enabled: Bool; var hours: Double; var level: String }

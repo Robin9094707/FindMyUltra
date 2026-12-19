@@ -111,13 +111,14 @@ struct AlertSettingsView: View {
                 Toggle("Wache (Diebstahlschutz)", isOn: $a.guardMode.enabled)
                 Stepper("Radius \(formatDistance(a.guardMode.radiusM))", value: $a.guardMode.radiusM, in: 30...5000, step: 10)
                 LevelPicker(title: "Stufe", level: $a.guardMode.level)
+                GuardOptions(deviceID: device.id, config: $a.guardMode)
                 if let t = a.guardMode.armedAt, a.guardMode.enabled {
                     LabeledContent("Scharf seit", value: Date(timeIntervalSince1970: t).shortDE)
                 }
             } header: {
                 Label("Wache", systemImage: "shield.lefthalf.filled")
             } footer: {
-                Text("Merkt sich den aktuellen Standort. Sobald das Objekt außerhalb des Radius gesichtet wird, kommt (alle 2 min) ein Alarm. Ideal fürs Fahrrad oder Auto.")
+                Text("Die Wache nutzt den letzten gemeldeten Standort beim Einschalten. Bei einer neuen Sichtung außerhalb des Radius löst sie Alarm aus. Für kritische Hinweise muss Bark die entsprechende iOS-Berechtigung haben.")
             }
 
             Section {
@@ -248,5 +249,63 @@ struct NotificationsView: View {
             .padding(.top, 8)
         }
         .task { await model.reloadNotifications() }
+    }
+}
+
+private struct GuardOptions: View {
+    @Environment(AppModel.self) private var model
+    let deviceID: String
+    @Binding var config: GuardAlert
+    @State private var testing = false
+    @State private var result: String?
+    @State private var confirm = false
+
+    var body: some View {
+        Picker("Wiederholung", selection: Binding(
+            get: { config.repeatMinutes ?? 2 },
+            set: { minutes in
+                config.repeatMinutes = minutes
+                if minutes == 0 { config.persistent = false }
+            })) {
+            Text("Einmal pro Verlassen").tag(0)
+            ForEach([1, 2, 5, 10, 15, 30, 60], id: \.self) { minutes in
+                Text("Alle \(minutes) Min.").tag(minutes)
+            }
+        }
+        if (config.repeatMinutes ?? 2) > 0 {
+            Toggle("Auch ohne neue Sichtung erinnern", isOn: Binding(
+                get: { config.persistent ?? false }, set: { config.persistent = $0 }))
+            Text(config.persistent == true
+                 ? "Der Server erinnert bis zur Rückkehr oder bis du die Wache ausschaltest. Die letzte Sichtung kann veraltet sein."
+                 : "Weitere Alarme nur bei neuen Sichtungen außerhalb des Radius.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if config.level == "critical" {
+            Toggle("Bark-Ton wiederholen", isOn: Binding(
+                get: { config.repeatSound ?? true }, set: { config.repeatSound = $0 }))
+        }
+        Button { confirm = true } label: {
+            HStack {
+                Label("Wache mit Bark testen", systemImage: "bell.and.waves.left.and.right")
+                if testing { ProgressView() }
+            }
+        }.disabled(testing)
+        .confirmationDialog("Eine Testmeldung an alle eingerichteten Bark-Geräte senden?",
+                            isPresented: $confirm, titleVisibility: .visible) {
+            Button("Jetzt testen") { Task { await test() } }
+        } message: { Text("Die ausgewählte Stufe und der Ton werden verwendet. Die Wache bleibt unverändert.") }
+        if let result { Text(result).font(.footnote).foregroundStyle(.secondary) }
+    }
+
+    private func test() async {
+        guard let api = model.api else { return }
+        testing = true
+        result = nil
+        defer { testing = false }
+        do {
+            let response: OKResult = try await api.send("POST", "/api/devices/\(APIClient.seg(deviceID))/guard-test",
+                json: ["level": config.level, "repeat_sound": config.repeatSound ?? true])
+            result = response.ok == true ? "Bark hat die Testmeldung angenommen." : response.error ?? "Bark bitte unter Ich einrichten."
+        } catch { result = error.localizedDescription }
     }
 }

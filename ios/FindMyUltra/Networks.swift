@@ -224,6 +224,8 @@ extension AppModel {
     /// „Orten“ – je nach Netz: Google zuerst direkt auf dem iPhone, sonst über den Server.
     func locate(_ d: Device) async {
         guard !isRefreshing else { return }
+        refreshingItem = d.id
+        defer { if !isRefreshing { refreshingItem = nil } }
         if d.net == .google, let ext = d.extId {
             let store = GoogleTrackerStore.shared
             if GoogleLink.inUse, !store.hasDevice(ext) {

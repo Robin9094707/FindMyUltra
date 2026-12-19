@@ -8,10 +8,11 @@ import CoreLocation
 import MapKit
 
 enum SheetSection: String, CaseIterable, Identifiable {
-    case items, devices, alerts, me
+    case home, items, devices, alerts, me
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .home: "Start"
         case .items: "Objekte"
         case .devices: "Geräte"
         case .alerts: "Mitteilungen"
@@ -20,6 +21,7 @@ enum SheetSection: String, CaseIterable, Identifiable {
     }
     var short: String {
         switch self {
+        case .home: "Start"
         case .items: "Objekte"
         case .devices: "Geräte"
         case .alerts: "Alarme"
@@ -28,6 +30,7 @@ enum SheetSection: String, CaseIterable, Identifiable {
     }
     var icon: String {
         switch self {
+        case .home: "house.fill"
         case .items: "circle.grid.2x2.fill"
         case .devices: "iphone.gen3"
         case .alerts: "bell.fill"
@@ -159,7 +162,7 @@ final class AppModel {
     var addresses: [String: String] = [:]
 
     // UI (Sheet wie in „Wo ist?“)
-    var section: SheetSection = SheetSection(rawValue: UserDefaults.standard.string(forKey: "section") ?? "") ?? .items {
+    var section: SheetSection = SheetSection(rawValue: UserDefaults.standard.string(forKey: "section") ?? "") ?? .home {
         didSet { UserDefaults.standard.set(section.rawValue, forKey: "section") }
     }
     var sheetPath: [DeviceRoute] = AppModel.restoredPath() {
@@ -174,6 +177,11 @@ final class AppModel {
             UserDefaults.standard.set(s, forKey: "detent")
         }
     }
+    var dashboard = HomeLayout()
+    var dashboardReady = false
+    var savingDashboard = false
+    var refreshingItem: String?
+    var refreshingDevice: String?
     var isRefreshing = false
 
     // Karte & Verlauf des fokussierten Objekts
@@ -383,6 +391,8 @@ final class AppModel {
         devices = []; status = nil; settings = nil; me = nil; notifications = []; history = [:]
         appleDevices = []
         sheetPath = []
+        dashboard = HomeLayout()
+        dashboardReady = false
         AppCache.clear()
     }
 
@@ -402,6 +412,7 @@ final class AppModel {
         me = mm
         notifications = nn.notifications
         await reloadAppleDevices()
+        await loadDashboard()
         lastFullLoad = .now
         // Wiederhergestellte Ansicht prüfen: Objekt gibt es evtl. nicht mehr
         if let r = sheetPath.last, !r.recording,
@@ -450,8 +461,9 @@ final class AppModel {
         guard let api else { return nil }
         guard !isRefreshing else { return nil }
         Haptics.soft()
+        refreshingItem = deviceID
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer { isRefreshing = false; refreshingItem = nil }
         var body: [String: Any] = ["wait": true, "full": full ?? thoroughRefresh, "timeout": 110]
         if let deviceID { body["device_id"] = deviceID }
         do {
@@ -529,23 +541,26 @@ final class AppModel {
 
     func openApple(_ id: String) {
         Haptics.selection()
-        section = .devices
-        if sheetPath.last?.id != id { sheetPath = [DeviceRoute(id: id, apple: true)] }
-        if detent == .peek { detent = .medium }
+        if section != .home { section = .devices }
+        detent = .medium
+        sheetPath = [DeviceRoute(id: id, apple: true)]
+        focusApple(id)
     }
 
     func focusApple(_ id: String) {
         focusedID = nil
         track = []
+        historyVisible = false
         focusedAppleID = id
-        if let b = appleDevice(id)?.best { show(center: b.coordinate, meters: max(700, (b.accuracy ?? 50) * 8)) }
+        if let b = appleDevice(id)?.best { show(center: b.coordinate, meters: max(180, (b.accuracy ?? 50) * 6)) }
     }
 
     func refreshApple(_ id: String? = nil) async {
         guard let api, !isRefreshingApple else { return }
         Haptics.soft()
+        refreshingDevice = id
         isRefreshingApple = true
-        defer { isRefreshingApple = false }
+        defer { isRefreshingApple = false; refreshingDevice = nil }
         var body: [String: Any] = ["full": thoroughRefresh, "timeout": 90]
         if let id { body["id"] = id }
         do {
@@ -575,14 +590,15 @@ final class AppModel {
             return
         }
         Haptics.selection()
-        section = .items
-        if sheetPath.last?.id != id { sheetPath = [DeviceRoute(id: id)] }
-        if detent == .peek { detent = .medium }
+        if section != .home { section = .items }
+        detent = .medium
+        sheetPath = [DeviceRoute(id: id)]
     }
 
     // MARK: Fokus, Verlauf & Kamera
 
     func focus(_ id: String) async {
+        focusedAppleID = nil
         if focusedID != id {
             focusedID = id
             track = []
@@ -590,7 +606,7 @@ final class AppModel {
             historyVisible = false
             historyRange = .h24
         }
-        if let r = device(id).flatMap({ position($0) }) { show(center: r.coordinate, meters: 900) }
+        if let r = device(id).flatMap({ position($0) }) { show(center: r.coordinate, meters: max(180, Double(r.accuracy ?? 45) * 6)) }
         await reloadTrack(id, keepCursor: false)
         if historyVisible { fitTrack() }
     }
@@ -604,7 +620,7 @@ final class AppModel {
         } else if let id = focusedID, let r = device(id).flatMap({ position($0) }) {
             selectedStayID = nil
             cursor = track.isEmpty ? nil : track.count - 1
-            show(center: r.coordinate, meters: 900)
+            show(center: r.coordinate, meters: max(180, Double(r.accuracy ?? 45) * 6))
         }
     }
 
@@ -790,6 +806,8 @@ final class AppModel {
         switch event {
         case "status":
             if let s = try? api.decoder.decode(ServerStatus.self, from: data) { status = s }
+        case "dashboard":
+            if let value = try? api.decoder.decode(HomeLayout.self, from: data) { acceptDashboard(value) }
         case "devices":
             if let d = try? api.decoder.decode(DevicesEnvelope.self, from: data) { devices = d.devices }
         case "device":

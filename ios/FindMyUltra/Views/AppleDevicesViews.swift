@@ -131,6 +131,7 @@ struct DevicesTabView: View {
             Section {
                 ForEach(model.appleDevices) { d in
                     Button { model.openApple(d.id) } label: { AppleDeviceRow(device: d) }
+                        .contextMenu { OrganizeActions(key: "apple:" + d.id) }
                         .buttonStyle(.plain)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -228,6 +229,7 @@ struct AppleDeviceRow: View {
                 }
             }
             Spacer(minLength: 0)
+            SearchSpinner(key: "apple:" + device.id)
             VStack(alignment: .trailing, spacing: 4) {
                 if let b = device.best, let dist = model.distanceFromUser(lat: b.lat, lon: b.lon) {
                     Text(dist).font(.subheadline).foregroundStyle(.secondary)
@@ -344,6 +346,7 @@ struct AppleDeviceDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         header(d)
+                        OrganizeBar(key: "apple:" + d.id)
                         actions(d)
                         if d.isAirPods { CaseStatusCard(device: d) }
                         locationsCard(d)
@@ -401,6 +404,7 @@ struct AppleDeviceDetailView: View {
                         .foregroundStyle(.secondary).lineLimit(1)
                     HStack(spacing: 6) {
                         AgeText(date: b.date).fontWeight(.medium)
+                        SearchSpinner(key: "apple:" + d.id)
                         SourceBadge(best: b)
                         if let t = d.batteryText {
                             Text("·").foregroundStyle(.secondary)
@@ -417,7 +421,7 @@ struct AppleDeviceDetailView: View {
                     }
                     .font(.subheadline)
                 } else {
-                    Text("Kein Standort gefunden").foregroundStyle(.secondary)
+                    HStack { Text("Kein Standort gefunden").foregroundStyle(.secondary); SearchSpinner(key: "apple:" + d.id) }
                 }
             }
             Spacer()
@@ -435,7 +439,7 @@ struct AppleDeviceDetailView: View {
     private func actions(_ d: AppleDevice) -> some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
             Button { Task { await model.refreshApple(d.id) } } label: {
-                ActionTile(title: model.isRefreshingApple ? "Suche …" : "Orten", subtitle: "Online + Offline",
+                ActionTile(title: model.busy("apple:" + d.id) ? "Suche …" : "Orten", subtitle: "Online + Offline",
                            icon: "location.magnifyingglass", color: .blue)
             }
             .disabled(model.isRefreshingApple)

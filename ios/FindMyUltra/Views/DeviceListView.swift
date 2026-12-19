@@ -145,6 +145,7 @@ extension DeviceListView {
             .tint(.blue)
         }
         .contextMenu {
+            OrganizeActions(key: "item:" + d.id)
             Button { Task { await model.locate(d) } } label: {
                 Label("Jetzt orten", systemImage: "location.magnifyingglass")
             }
@@ -191,6 +192,7 @@ struct DeviceRow: View {
                 }
             }
             Spacer(minLength: 0)
+            SearchSpinner(key: "item:" + device.id)
             VStack(alignment: .trailing, spacing: 4) {
                 if let r = model.position(device), let dist = model.distanceFromUser(r) {
                     Text(dist).font(.subheadline).foregroundStyle(.secondary)

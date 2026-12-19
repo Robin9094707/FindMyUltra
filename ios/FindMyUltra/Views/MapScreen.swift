@@ -24,8 +24,30 @@ struct MapScreen: View {
     @State private var fitted = false
     @State private var showStyleMenu = false
 
+    @State private var pinSpacing: Double = 42
+
+    private var target: (CLLocationCoordinate2D, Double)? {
+        if let d = focused, let p = model.position(d) { return (p.coordinate, Double(p.accuracy ?? 5)) }
+        if let id = model.focusedAppleID, let b = model.appleDevice(id)?.best { return (b.coordinate, b.accuracy ?? 5) }
+        return nil
+    }
+
+    private func obscures(_ coordinate: CLLocationCoordinate2D, radius: Double) -> Bool {
+        guard let (center, accuracy) = target else { return false }
+        let circles = model.circleMode == .off ? 0 : max(accuracy, 5) + max(radius, 5)
+        return distance(center, coordinate) < max(pinSpacing, circles)
+    }
+
+    private var applePins: [AppleDevice] {
+        model.mapAppleDevices.filter { d in
+            guard let b = d.best else { return false }
+            return d.id == model.focusedAppleID || !obscures(b.coordinate, radius: b.accuracy ?? 5)
+        }
+    }
+
     private var pins: [Pin] {
         model.mapItems.compactMap { d in model.position(d).map { Pin(device: d, report: $0) } }
+            .filter { $0.id == model.focusedID || !obscures($0.report.coordinate, radius: Double($0.report.accuracy ?? 5)) }
     }
 
     private var focused: Device? { model.focusedID.flatMap { model.device($0) } }
@@ -44,6 +66,11 @@ struct MapScreen: View {
     var body: some View {
         @Bindable var model = model
         mapView
+            .onMapCameraChange(frequency: .onEnd) { context in
+                let region = context.region
+                let width = region.span.longitudeDelta * 111320 * cos(region.center.latitude * .pi / 180)
+                pinSpacing = max(4, width * 62 / Double(max(1, UIScreen.main.bounds.width)))
+            }
             .mapStyle(style.style)
             .mapControls {
                 MapCompass(scope: mapScope)
@@ -171,7 +198,7 @@ struct MapScreen: View {
             }
 
             // Apple-Geräte (bester Standort: online oder offline)
-                ForEach(model.mapAppleDevices) { a in
+                ForEach(applePins) { a in
                     if let b = a.best {
                         if model.circleMode != .off {
                             MapCircle(center: b.coordinate, radius: CLLocationDistance(max(b.accuracy ?? 5, 5)))
@@ -188,7 +215,7 @@ struct MapScreen: View {
             // AirPods/Teile des ausgewählten Geräts einzeln (links/rechts/Case/online)
             if !model.isolating, let a = model.focusedAppleID.flatMap({ model.appleDevice($0) }) {
                 ForEach(a.parts.filter { $0.last != nil && !(a.best?.role == $0.role && a.best?.isOnline == false) }) { p in
-                    if let l = p.last, let role = PartRole(rawValue: p.role) {
+                    if let l = p.last, let role = PartRole(rawValue: p.role), !obscures(l.coordinate, radius: Double(l.accuracy ?? 5)) {
                         Annotation(role.short, coordinate: l.coordinate, anchor: .bottom) {
                             ApplePin(device: a, selected: false, symbolOverride: role == .main ? nil : role.symbol,
                                      label: role == .main ? "OFF" : role.short.uppercased())
@@ -196,7 +223,7 @@ struct MapScreen: View {
                         }
                     }
                 }
-                if let o = a.online, a.best?.isOnline == false {
+                if let o = a.online, a.best?.isOnline == false, !obscures(o.coordinate, radius: o.accuracy ?? 5) {
                     Annotation("Online", coordinate: o.coordinate, anchor: .bottom) {
                         ApplePin(device: a, selected: false, label: "ON").scaleEffect(0.8, anchor: .bottom)
                     }
@@ -306,7 +333,7 @@ struct MapScreen: View {
     }
 
     private func fitIfNeeded() {
-        guard !fitted, !pins.isEmpty else { return }
+        guard !fitted, model.sheetPath.isEmpty, !pins.isEmpty else { return }
         fitted = true
         model.fitAll()
     }
