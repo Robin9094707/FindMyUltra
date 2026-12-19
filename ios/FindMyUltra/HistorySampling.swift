@@ -2,7 +2,7 @@ import Foundation
 
 extension Array where Element == Report {
     func displayIndices(limit: Int) -> [Int] {
-        guard count > limit, limit > 1 else { return Array(indices) }
+        guard count > limit, limit > 1 else { return Array<Int>(indices) }
         return (0..<limit).map { $0 * (count - 1) / (limit - 1) }
     }
 

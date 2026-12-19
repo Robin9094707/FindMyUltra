@@ -4964,11 +4964,18 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
     def start(p: dict) -> dict:
         return {"pts": [p], "lat": p["lat"], "lon": p["lon"], "outliers": 0, "next_ts": None}
 
-    queue = list(pts)
-    i = 0
-    while i < len(queue):
-        p = queue[i]
-        i += 1
+    # Refit robustly at geometric intervals during long visits. The final center
+    # always includes all points. Short visits preserve the original behavior.
+    def refit(c: dict, final: bool = False) -> None:
+        count = len(c["pts"])
+        if final or count <= 32 or count >= c.get("next_fit", 33):
+            c["lat"], c["lon"] = _weighted_center(c["pts"])
+            c["next_fit"] = count + max(1, count // 4)
+
+    from collections import deque
+    queue = deque(pts)
+    while queue:
+        p = queue.popleft()
         weak = float(p.get("accuracy") or 0) > max_acc
         if cur is None:
             if not weak:
@@ -4984,7 +4991,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
                 cur["outliers"] += len([x for x in pending if float(x.get("accuracy") or 0) <= max_acc])
                 pending = []
             cur["pts"].append(p)
-            cur["lat"], cur["lon"] = _weighted_center(cur["pts"])
+            refit(cur)
             continue
         if weak:
             continue  # ungenauer Bericht außerhalb: ignorieren
@@ -4994,7 +5001,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
             cur["next_ts"] = pending[0]["ts"]
             close()
             # Ausstehende Berichte neu auswerten – sie können einen neuen Aufenthalt bilden
-            queue[i:i] = pending
+            queue.extendleft(reversed(pending))
             pending = []
     if cur is not None:
         if pending:
@@ -5004,6 +5011,8 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
     # Zusammenfassen: gleicher Ort, kurze Lücke
     merged: list[dict] = []
     for c in clusters:
+        if len(c["pts"]) > 32:
+            refit(c, final=True)
         if merged:
             m = merged[-1]
             gap = c["pts"][0]["ts"] - m["pts"][-1]["ts"]
@@ -5011,7 +5020,7 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
                 m["pts"] += c["pts"]
                 m["outliers"] += c["outliers"]
                 m["next_ts"] = c["next_ts"]
-                m["lat"], m["lon"] = _weighted_center(m["pts"])
+                refit(m)
                 continue
         merged.append(c)
 
@@ -5022,6 +5031,8 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
         dur = cp[-1]["ts"] - cp[0]["ts"]
         if len(cp) < min_pts or dur < min_dur:
             continue
+        if len(cp) > 32:
+            refit(c, final=True)
         d = sorted(haversine(c["lat"], c["lon"], p["lat"], p["lon"]) for p in cp)
         spread = d[min(len(d) - 1, int(len(d) * 0.9))]
         accs = sorted(float(p.get("accuracy") or 0) for p in cp)
@@ -5038,11 +5049,24 @@ def compute_stays(reports: list[dict], cfg: dict, now_ts: float | None = None) -
 
     # Häufige Orte
     places: list[dict] = []
+    # Earth-centered cells avoid scanning every visited place and work at ±180°.
+    cells = {}
+    def cell(st):
+        a, b = math.radians(st["lat"]), math.radians(st["lon"])
+        scale = 6371000 / max(radius, 1)
+        return tuple(math.floor(scale * value) for value in
+                     (math.cos(a)*math.cos(b), math.cos(a)*math.sin(b), math.sin(a)))
+
     for st in sorted(stays, key=lambda x: -x["duration"]):
-        pl = next((p for p in places if haversine(p["lat"], p["lon"], st["lat"], st["lon"]) <= radius), None)
+        x, y, z = cell(st)
+        nearby = (i for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                  for i in cells.get((x+dx, y+dy, z+dz), ()))
+        pl = next((places[i] for i in sorted(nearby)
+                   if haversine(places[i]["lat"], places[i]["lon"], st["lat"], st["lon"]) <= radius), None)
         if pl is None:
             pl = {"id": f"p{len(places) + 1}", "lat": st["lat"], "lon": st["lon"], "visits": 0,
                   "total_duration": 0.0, "last_seen": 0.0, "radius": st["radius"]}
+            cells.setdefault((x, y, z), []).append(len(places))
             places.append(pl)
         pl["visits"] += 1
         pl["total_duration"] += st["duration"]
@@ -8670,7 +8694,9 @@ def build_app(st: State) -> web.Application:
         se = {"apple_id": aid, "source": "both", "start_ts": _f(req.query.get("since")) or 0,
               "effective_end": _f(req.query.get("until"))}
         pts = session_points(st, se)
-        return web.json_response({"points": pts, **compute_stays(pts, dict(st.store.settings().get("stays", {})))})
+        summary = await asyncio.to_thread(compute_stays, pts, dict(st.store.settings().get("stays", {})))
+        return web.Response(body=await asyncio.to_thread(json_bytes, {"points": pts, **summary}),
+                            content_type="application/json")
 
     async def session_points_route(req: web.Request) -> web.Response:
         se = st.store.recording(int(req.match_info["sid"]))
