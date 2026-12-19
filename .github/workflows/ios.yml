@@ -44,6 +44,12 @@ jobs:
           xcrun swiftc FindMyUltra/FastPairModel.swift Tests/main.swift -o "$RUNNER_TEMP/model-tests"
           "$RUNNER_TEMP/model-tests"
 
+      - name: History sampling tests
+        working-directory: ios
+        run: |
+          xcrun swiftc FindMyUltra/HistorySampling.swift Tests/History/main.swift -o "$RUNNER_TEMP/history-tests"
+          "$RUNNER_TEMP/history-tests"
+
       - name: XcodeGen installieren
         run: brew install xcodegen
 

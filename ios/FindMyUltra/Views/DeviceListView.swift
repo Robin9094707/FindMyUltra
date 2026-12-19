@@ -4,6 +4,7 @@ struct DeviceListView: View {
     @Environment(AppModel.self) private var model
     @State private var importing = false
     @State private var importMessage: String?
+    @State private var sharedItems = false
     @State private var fromICloud = false
 
     var body: some View {
@@ -81,6 +82,7 @@ struct DeviceListView: View {
                 Text("Objekte").font(.largeTitle.bold())
                 Spacer()
                 Menu {
+                    Button { sharedItems = true } label: { Label("Geteilte AirTags", systemImage: "airtag") }
                     Button {
                         fromICloud = true
                     } label: {
@@ -107,6 +109,13 @@ struct DeviceListView: View {
                 Task { importMessage = await KeyImporter.importFiles(urls, model: model) }
             } onCancel: { importing = false }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $sharedItems) {
+            NavigationStack {
+                SharedItemsView().toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Fertig") { sharedItems = false } }
+                }
+            }
         }
         .sheet(isPresented: $fromICloud) {
             NavigationStack {

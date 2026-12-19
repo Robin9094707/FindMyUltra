@@ -125,6 +125,7 @@ final class AppModel {
         guard let r: RecordingPoints = try? await api.get("/api/sessions/\(sid)/points"),
               focusedRecordingID == sid else { return }
         let wasAtEnd = cursor == nil || cursor == track.count - 1
+        onlinePointCount = r.points.reduce(0) { $0 + ($1.isOnline ? 1 : 0) }
         recording = r.session
         track = r.points
         withAnimation(.smooth) {
@@ -158,25 +159,14 @@ final class AppModel {
     var me: MeInfo?
     var notifications: [ServerNotification] = []
     var unreadAlerts: Int = 0
-    var history: [String: [Report]] = [:]
     var addresses: [String: String] = [:]
 
     // UI (Sheet wie in „Wo ist?“)
-    var section: SheetSection = SheetSection(rawValue: UserDefaults.standard.string(forKey: "section") ?? "") ?? .home {
-        didSet { UserDefaults.standard.set(section.rawValue, forKey: "section") }
+    var section: SheetSection = UserDefaults.standard.string(forKey: "launchSection") == "items" ? .items : .home
+    var sheetPath: [DeviceRoute] = [] {
+        didSet { if sheetPath.isEmpty { clearFocus() } }
     }
-    var sheetPath: [DeviceRoute] = AppModel.restoredPath() {
-        didSet {
-            if sheetPath.isEmpty { clearFocus() }
-            if let d = try? JSONEncoder().encode(sheetPath) { UserDefaults.standard.set(d, forKey: "sheetPath") }
-        }
-    }
-    var detent: PresentationDetent = AppModel.restoredDetent() {
-        didSet {
-            let s = detent == .peek ? "peek" : detent == .large ? "large" : "medium"
-            UserDefaults.standard.set(s, forKey: "detent")
-        }
-    }
+    var detent: PresentationDetent = .medium
     var dashboard = HomeLayout()
     var dashboardReady = false
     var savingDashboard = false
@@ -199,8 +189,17 @@ final class AppModel {
     /// Verlauf erst auf Knopfdruck zeigen – standardmäßig nur der aktuelle Standort.
     var historyVisible = false
     /// Verlaufspunkte – der Cursor wird immer im gültigen Bereich gehalten (sonst Absturz beim Zeichnen).
+    var onlinePointCount = 0
+    var trackVersion = 0
+    var loadingTrack = false
+    var trackError: String?
+    private var trackRequest = UUID()
+    private var arriving: [Report] = []
     var track: [Report] = [] {
-        didSet { if let c = cursor, !track.indices.contains(c) { cursor = track.isEmpty ? nil : track.count - 1 } }
+        didSet {
+            trackVersion &+= 1
+            if let c = cursor, !track.indices.contains(c) { cursor = track.isEmpty ? nil : track.count - 1 }
+        }
     }
     var cursor: Int? {
         didSet {
@@ -283,20 +282,6 @@ final class AppModel {
                 isConnected = true
                 isBooting = false
             }
-        }
-    }
-
-    private static func restoredPath() -> [DeviceRoute] {
-        guard let d = UserDefaults.standard.data(forKey: "sheetPath"),
-              let p = try? JSONDecoder().decode([DeviceRoute].self, from: d) else { return [] }
-        return Array(p.suffix(1))
-    }
-
-    private static func restoredDetent() -> PresentationDetent {
-        switch UserDefaults.standard.string(forKey: "detent") {
-        case "peek": .peek
-        case "large": .large
-        default: .medium
         }
     }
 
@@ -388,7 +373,7 @@ final class AppModel {
         Keychain.delete("token")
         api = nil
         isConnected = false
-        devices = []; status = nil; settings = nil; me = nil; notifications = []; history = [:]
+        devices = []; status = nil; settings = nil; me = nil; notifications = []
         appleDevices = []
         sheetPath = []
         dashboard = HomeLayout()
@@ -449,7 +434,6 @@ final class AppModel {
         var q: [URLQueryItem] = []
         if let since { q.append(.init(name: "since", value: String(since))) }
         let r: ReportsEnvelope = try await api.get("/api/devices/\(id)/reports", query: q)
-        history[id] = r.reports
         return r.reports
     }
 
@@ -542,15 +526,11 @@ final class AppModel {
     func openApple(_ id: String) {
         Haptics.selection()
         if section != .home { section = .devices }
-        detent = .medium
-        sheetPath = [DeviceRoute(id: id, apple: true)]
-        focusApple(id)
+        navigate(to: DeviceRoute(id: id, apple: true))
     }
 
     func focusApple(_ id: String) {
-        focusedID = nil
-        track = []
-        historyVisible = false
+        clearFocus()
         focusedAppleID = id
         if let b = appleDevice(id)?.best { show(center: b.coordinate, meters: max(180, (b.accuracy ?? 50) * 6)) }
     }
@@ -591,8 +571,14 @@ final class AppModel {
         }
         Haptics.selection()
         if section != .home { section = .items }
-        detent = .medium
-        sheetPath = [DeviceRoute(id: id)]
+        navigate(to: DeviceRoute(id: id))
+    }
+
+    private func navigate(to route: DeviceRoute) {
+        if detent != .medium { detent = .medium }
+        guard sheetPath.last != route else { return }
+        if UIAccessibility.isReduceMotionEnabled { sheetPath = [route] }
+        else { withAnimation(.snappy(duration: 0.32)) { sheetPath = [route] } }
     }
 
     // MARK: Fokus, Verlauf & Kamera
@@ -600,20 +586,19 @@ final class AppModel {
     func focus(_ id: String) async {
         focusedAppleID = nil
         if focusedID != id {
+            clearFocus()
             focusedID = id
-            track = []
-            cursor = nil
-            historyVisible = false
             historyRange = .h24
         }
         if let r = device(id).flatMap({ position($0) }) { show(center: r.coordinate, meters: max(180, Double(r.accuracy ?? 45) * 6)) }
+        try? await Task.sleep(for: .milliseconds(320))
+        guard !Task.isCancelled, focusedID == id, !loadingTrack, track.isEmpty else { return }
         await reloadTrack(id, keepCursor: false)
-        if historyVisible { fitTrack() }
     }
 
     func setHistoryVisible(_ on: Bool) {
         Haptics.soft()
-        withAnimation(.smooth(duration: 0.4)) { historyVisible = on }
+        historyVisible = on
         if on {
             if cursor == nil, !track.isEmpty { cursor = track.count - 1 }
             fitTrack()
@@ -625,6 +610,11 @@ final class AppModel {
     }
 
     func clearFocus() {
+        trackRequest = UUID()
+        loadingTrack = false
+        arriving = []
+        trackError = nil
+        staysTask?.cancel()
         focusedRecordingID = nil
         recording = nil
         focusedAppleID = nil
@@ -679,13 +669,33 @@ final class AppModel {
     }
 
     func reloadTrack(_ id: String, keepCursor: Bool) async {
-        let since: Double? = historyRange == .all ? nil : Date().timeIntervalSince1970 - historyRange.rawValue
-        guard let r = try? await loadHistory(id, since: since), focusedID == id else { return }
-        let wasAtEnd = cursor == nil || cursor == track.count - 1
-        track = r
-        if !keepCursor || wasAtEnd { cursor = r.isEmpty ? nil : r.count - 1 }
-        else if let c = cursor, c >= r.count { cursor = r.count - 1 }
-        reloadStays()
+        guard focusedID == id else { return }
+        let range = historyRange
+        let request = UUID()
+        trackRequest = request
+        loadingTrack = true
+        trackError = nil
+        if !keepCursor {
+            staysTask?.cancel()
+            stays = []; places = []; selectedStayID = nil
+            track = []; cursor = nil
+        }
+        let since: Double? = range == .all ? nil : Date().timeIntervalSince1970 - range.rawValue
+        defer {
+            if trackRequest == request { loadingTrack = false; arriving = [] }
+        }
+        do {
+            let reports = try await loadHistory(id, since: since)
+            guard !Task.isCancelled, trackRequest == request, focusedID == id, historyRange == range else { return }
+            let selected = keepCursor && cursor != track.count - 1 ? cursorReport?.id : nil
+            let updates = arriving.filter { $0.deviceId == id && $0.ts >= (since ?? 0) }
+            track = reports.mergingReports(updates)
+            cursor = selected.flatMap { key in track.firstIndex { $0.id == key } } ?? track.indices.last
+            if historyVisible && !keepCursor { fitTrack() }
+            reloadStays()
+        } catch {
+            if !Task.isCancelled && trackRequest == request { trackError = error.localizedDescription }
+        }
     }
 
     var cursorReport: Report? {
@@ -814,11 +824,6 @@ final class AppModel {
             if let d = try? api.decoder.decode(Device.self, from: data) { replace(d) }
         case "reports":
             if let r = try? api.decoder.decode(ReportsEvent.self, from: data) {
-                if var h = history[r.deviceId] {
-                    h.append(contentsOf: r.reports)
-                    h.sort { $0.ts < $1.ts }
-                    history[r.deviceId] = h
-                }
                 if sinceTs != nil {
                     Task { await loadNewSince() }
                 }
@@ -829,10 +834,10 @@ final class AppModel {
                 if r.deviceId == focusedID {
                     let atEnd = cursor == nil || cursor == track.count - 1
                     let since = historyRange == .all ? 0 : Date().timeIntervalSince1970 - historyRange.rawValue
-                    var t = track + r.reports.filter { $0.ts >= since }
-                    t.sort { $0.ts < $1.ts }
-                    track = t
-                    if atEnd { cursor = t.isEmpty ? nil : t.count - 1 }
+                    if loadingTrack { arriving.append(contentsOf: r.reports) }
+                    let selected = atEnd ? nil : cursorReport?.id
+                    track = track.mergingReports(r.reports.filter { $0.ts >= since })
+                    cursor = selected.flatMap { key in track.firstIndex { $0.id == key } } ?? track.indices.last
                     Haptics.light()
                     reloadStays(delay: 1.5)
                 }

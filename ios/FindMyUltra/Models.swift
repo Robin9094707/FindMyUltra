@@ -929,6 +929,10 @@ struct KeychainCandidate: Codable, Hashable, Identifiable {
 }
 
 struct KeychainSkipped: Codable, Hashable {
+    var name: String?
+    var model: String?
+    var hardware: String?
+    var pairedAt: Double?
     var beaconId: String?
     var reason: String?
 }
@@ -947,6 +951,7 @@ struct KeychainStatus: Codable {
     var candidates: [KeychainCandidate]?
     var skipped: [KeychainSkipped]?
     var undecryptable: Int?
+    var breakdown: [String: Int]?
     var imported: [ImportResult.Added]?
     var expiresAt: Double?
 

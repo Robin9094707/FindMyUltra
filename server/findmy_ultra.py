@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -4327,6 +4327,31 @@ def b64plist(d):
     return base64.b64encode(plistlib.dumps(naive(d), fmt=plistlib.FMT_BINARY)).decode() if d else None
 
 
+class SummaryCounts(logging.Handler):
+    """The pinned exporter publishes only aggregate reasons for unreadable rows."""
+    def __init__(self):
+        super().__init__()
+        self.buckets = {}
+
+    def emit(self, record):
+        if record.msg != "%d record(s) in the zone did not decrypt: %s":
+            return
+        try:
+            total, summary = record.args
+            buckets = {}
+            for pair in summary.split(", "):
+                key, n = pair.rsplit(" x", 1)
+                category = {"no key held": "missing", "would not decrypt": "failed",
+                            "<untyped>": "untyped"}.get(key, "other")
+                if not n.isdecimal() or len(n) > 9:
+                    return
+                buckets[category] = buckets.get(category, 0) + int(n)
+            if sum(buckets.values()) == total:
+                self.buckets = buckets
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+
 async def main():
     first = await read() or {}
     from exporter import icloud
@@ -4433,7 +4458,13 @@ async def main():
             send(t="status", text="Schlüsselbund wird entsperrt …")
             await icloud.unlock(client, chosen, ask_pass, rejected)
             send(t="status", text="Entsperrt – AirTags werden aus iCloud gelesen und entschlüsselt …")
-            fetched = await icloud.fetch(client)
+            counts = SummaryCounts()
+            log = logging.getLogger(icloud.__name__)
+            log.addHandler(counts)
+            try:
+                fetched = await icloud.fetch(client)
+            finally:
+                log.removeHandler(counts)
         cands = []
         for c in fetched.candidates:
             cands.append({"beacon_id": c.beacon_id, "name": c.name, "emoji": c.emoji, "hardware": c.hardware,
@@ -4443,7 +4474,7 @@ async def main():
                           "alignment": b64plist(c.key_alignment_record)})
         send(t="result", candidates=cands,
              skipped=[{"beacon_id": s.beacon_id, "reason": s.reason} for s in fetched.skipped],
-             undecryptable=fetched.undecryptable)
+             undecryptable=fetched.undecryptable, breakdown=counts.buckets)
     except InvalidCredentialsError as e:
         send(t="error", kind="credentials", text=f"Apple-ID, Passwort oder Code abgelehnt: {e}")
     except RecoveryError as e:
@@ -4501,6 +4532,7 @@ class KeychainImport:
         self.candidates: list[dict] = []
         self.skipped: list[dict] = []
         self.undecryptable = 0
+        self.breakdown = {}
         self.result_at: float | None = None
         self.imported: list[dict] = []
         self.log_tail: list[str] = []
@@ -4539,7 +4571,7 @@ class KeychainImport:
             "demo": bool(self.st.args.demo),
             "saved_apple_id": saved_user, "saved_password": bool(getattr(acc, "_password", None)),
             "candidates": [{k: v for k, v in c.items() if not k.startswith("_")} for c in self.candidates],
-            "skipped": self.skipped, "undecryptable": self.undecryptable,
+            "skipped": self.skipped, "undecryptable": self.undecryptable, "breakdown": self.breakdown,
             "imported": self.imported, "expires_at": (self.result_at + self.RESULT_TTL) if self.result_at else None,
         }
 
@@ -4755,7 +4787,9 @@ class KeychainImport:
                 acc = FindMyAccessory.from_plist(owned, align, name=c.get("name"))
                 did = accessory_id(acc)
             except Exception as e:  # noqa: BLE001
-                self.skipped.append({"beacon_id": c.get("beacon_id"), "reason": f"nicht lesbar: {e}"})
+                self.skipped.append({"beacon_id": c.get("beacon_id"), "reason": "Format nicht unterstützt",
+                                     "name": c.get("name"), "hardware": c.get("hardware"),
+                                     "model": c.get("model"), "paired_at": c.get("paired_at")})
                 continue
             row = self.st.store.device_row(did)
             cands.append({
@@ -4767,6 +4801,7 @@ class KeychainImport:
                 "_owned": owned, "_align": align})
         cands.sort(key=lambda x: (x["already"], (x["name"] or "~").lower()))
         self.skipped += msg.get("skipped") or []
+        self.breakdown = msg.get("breakdown") or {}
         self._set(state="ready", candidates=cands, need=None, text=None,
                   undecryptable=int(msg.get("undecryptable") or 0), result_at=now())
 
@@ -4856,6 +4891,7 @@ class KeychainImport:
                           "existing_category": row.get("category", "item") if row else None,
                           "_owned": b"", "_align": None})
         self._set(state="ready", candidates=cands, need=None, text=None, result_at=now(),
+                  undecryptable=12, breakdown={"missing": 8, "other": 4},
                   skipped=[{"beacon_id": "DEMO-IPHONE", "reason": "hat keinen privaten Schlüssel – eines deiner eigenen Geräte (iPhone17,1)"}])
 
     async def cancel_soft(self) -> None:
@@ -7260,6 +7296,10 @@ def token_from(req: web.Request) -> str | None:
     return req.cookies.get("fmu_token") or req.query.get("token")
 
 
+def json_bytes(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def jerr(status: int, msg: str, **extra: Any) -> web.Response:
     return web.json_response({"ok": False, "error": msg, **extra}, status=status)
 
@@ -8369,8 +8409,10 @@ def build_app(st: State) -> web.Application:
 
     async def device_reports(req: web.Request) -> web.Response:
         q = req.query
-        return web.json_response({"reports": st.store.reports(
-            _f(q.get("since")), _f(q.get("until")), req.match_info["id"], int(q.get("limit", 50000)))})
+        rows = st.store.reports(_f(q.get("since")), _f(q.get("until")), req.match_info["id"],
+                                max(1, min(int(q.get("limit", 50000)), 200000)))
+        return web.Response(body=await asyncio.to_thread(json_bytes, {"reports": rows}),
+                            content_type="application/json")
 
     # --- Apple-Geräte -----------------------------------------------------------------
     def apple_list() -> dict:
@@ -8698,7 +8740,7 @@ def build_app(st: State) -> web.Application:
             if q.get(k) not in (None, ""):
                 cfg[k] = float(q[k])
         rows = st.store.reports(_f(q.get("since")), _f(q.get("until")), req.match_info["id"], 100000)
-        return web.json_response(compute_stays(rows, cfg))
+        return web.json_response(await asyncio.to_thread(compute_stays, rows, cfg))
 
     async def device_export_keys(req: web.Request) -> web.Response:
         t = st.registry.tracked.get(req.match_info["id"])

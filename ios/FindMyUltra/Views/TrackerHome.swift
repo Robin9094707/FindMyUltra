@@ -290,6 +290,7 @@ struct TrackerHome: View {
                     }
                 }
                 hints
+                SharedItemButton()
                 Button {
                     if let url = URL(string: "fmf1://") {
                         UIApplication.shared.open(url, options: [:]) { success in

@@ -411,8 +411,7 @@ struct RecordingDetailView: View {
     @State private var playing = false
     @State private var cursorAddress: String?
     @State private var confirmDelete = false
-    @State private var gpxURL: URL?
-    @State private var showAllRows = false
+    @State private var historyPage = 0
     @State private var renaming = false
     @State private var newName = ""
 
@@ -444,20 +443,25 @@ struct RecordingDetailView: View {
             cursorAddress = nil
             guard let r = model.cursorReport else { return }
             try? await Task.sleep(for: .milliseconds(300))
-            if !Task.isCancelled { cursorAddress = await model.address(for: r) }
+            guard !Task.isCancelled, model.historyVisible else { return }
+            let value = await model.address(for: r)
+            if !Task.isCancelled { cursorAddress = value }
         }
         .task(id: playing) {
             guard playing else { return }
             if (model.cursor ?? 0) >= model.track.count - 1 { model.cursor = 0 }
             while playing && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, model.historyVisible else { break }
                 let c = model.cursor ?? 0
                 if c >= model.track.count - 1 { playing = false; Haptics.success(); break }
                 model.cursor = c + 1
                 Haptics.selection()
             }
         }
-        .onChange(of: model.track) { _, _ in writeGPX() }
+        .onChange(of: model.trackVersion) { _, _ in
+            historyPage = min(historyPage, max(0, (model.track.count - 1) / 48))
+        }
         .alert("Aufzeichnung umbenennen", isPresented: $renaming) {
             TextField("Name", text: $newName)
             Button("Sichern") { Task { await patch(["name": newName]) } }
@@ -513,8 +517,8 @@ struct RecordingDetailView: View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 stat("\(model.track.count)", "Punkte")
-                stat("\(model.track.filter(\.isOnline).count)", "Online", .green)
-                stat("\(model.track.filter { !$0.isOnline }.count)", "Offline", .gray)
+                stat("\(model.onlinePointCount)", "Online", .green)
+                stat("\(model.track.count - model.onlinePointCount)", "Offline", .gray)
                 stat(formatDuration((r.effectiveEnd ?? Date().timeIntervalSince1970) - r.startTs), "Dauer")
             }
             Picker("Quelle", selection: Binding(get: { r.source }, set: { v in Task { await patch(["source": v]) } })) {
@@ -539,8 +543,8 @@ struct RecordingDetailView: View {
                     }
                     .buttonStyle(.glass)
                 }
-                if let gpxURL {
-                    ShareLink(item: gpxURL) { Image(systemName: "square.and.arrow.up").frame(width: 36, height: 30) }
+                if !model.track.isEmpty {
+                    ShareLink(item: HistoryFile(name: rec?.name ?? "Aufzeichnung", reports: model.track), preview: SharePreview("Standortverlauf.gpx")) { Image(systemName: "square.and.arrow.up").frame(width: 36, height: 30) }
                         .buttonStyle(.glass)
                 }
                 Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash").frame(width: 36, height: 30) }
@@ -604,7 +608,7 @@ struct RecordingDetailView: View {
     }
 
     private var strip: some View {
-        let t = model.track
+        let t = model.track.sampled(limit: 440)
         let first = t.first?.ts ?? 0
         let span = max((t.last?.ts ?? 1) - first, 1)
         let cur = model.cursorReport?.ts
@@ -625,8 +629,9 @@ struct RecordingDetailView: View {
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                guard geo.size.width > 0 else { return }
                 let target = first + Double(min(max(v.location.x / geo.size.width, 0), 1)) * span
-                if let i = t.firstIndex(where: { $0.ts >= target }), i != model.cursor { model.cursor = i; Haptics.selection() }
+                if let i = model.track.indexAtOrAfter(target), i != model.cursor { model.cursor = i; Haptics.selection() }
             })
         }
     }
@@ -661,10 +666,10 @@ struct RecordingDetailView: View {
     }
 
     private var pointList: some View {
-        let rows = Array(model.track.enumerated().reversed())
-        let shown = showAllRows ? rows : Array(rows.prefix(150))
+        let shown = model.track.page(historyPage)
         let groups = Dictionary(grouping: shown) { Calendar.current.startOfDay(for: $0.element.date) }
         return GlassSection(title: "Alle Punkte", systemImage: "list.bullet") {
+            HistoryPager(count: model.track.count, page: $historyPage)
             ForEach(groups.keys.sorted(by: >), id: \.self) { day in
                 Text(day.formatted(.dateTime.weekday(.wide).day().month(.wide).locale(Locale(identifier: "de_DE"))))
                     .font(.footnote.bold()).foregroundStyle(.secondary).padding(.top, 6)
@@ -687,9 +692,10 @@ struct RecordingDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
-            if !showAllRows && rows.count > 150 {
-                Button("Alle \(rows.count) Punkte anzeigen") { showAllRows = true }.buttonStyle(.glass)
+            if shown.isEmpty && !model.loadingTrack {
+                Text("Keine Punkte.").foregroundStyle(.secondary)
             }
+
         }
     }
 
@@ -732,17 +738,5 @@ struct RecordingDetailView: View {
         await model.reloadAppleDevices()
     }
 
-    private func writeGPX() {
-        let reports = model.track
-        guard !reports.isEmpty else { gpxURL = nil; return }
-        let iso = ISO8601DateFormatter()
-        var s = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"FindMy Ultra\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n<trk><name>\((rec?.name ?? "Aufzeichnung").replacingOccurrences(of: "<", with: ""))</name><trkseg>\n"
-        for r in reports {
-            s += "<trkpt lat=\"\(r.lat)\" lon=\"\(r.lon)\"><time>\(iso.string(from: r.date))</time><hdop>\(r.accuracy ?? 0)</hdop><src>\(r.source ?? "offline")</src></trkpt>\n"
-        }
-        s += "</trkseg></trk></gpx>\n"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("aufzeichnung-\(recordingID).gpx")
-        try? s.write(to: url, atomically: true, encoding: .utf8)
-        gpxURL = url
-    }
+
 }

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("launchSection") private var launchSection = "home"
     @State private var draft: ServerSettings?
     @State private var importing = false
     @State private var importResult: String?
@@ -16,6 +17,14 @@ struct SettingsView: View {
         @Bindable var model = model
         Form {
             serverSection
+            Section {
+                Picker("Beim Öffnen", selection: $launchSection) {
+                    Label("Start", systemImage: "house.fill").tag("home")
+                    Label("Objekte", systemImage: "circle.grid.2x2.fill").tag("items")
+                }
+            } footer: {
+                Text("Gilt beim nächsten vollständigen App-Start. Beim Wechsel zwischen Apps bleibt deine Ansicht erhalten.")
+            }
             Section {
                 NavigationLink { ChatGPTConnectorView() } label: {
                     Label("ChatGPT verbinden", systemImage: "link")
