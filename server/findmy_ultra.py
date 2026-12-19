@@ -159,7 +159,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import ClientSession, ClientTimeout, web
 
 APP_NAME = "FindMy Ultra"
-VERSION = "1.10.0"
+VERSION = "1.14.0"
 DATA_DIR = Path(os.environ.get("FMU_HOME", _HERE / "data"))
 log = logging.getLogger("findmy-ultra")
 
@@ -191,6 +191,50 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dp, dl = p2 - p1, math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def location_estimate(rows: list[dict]) -> dict | None:
+    """Newest first. Only the continuous, stationary tail may refine a pin."""
+    points = []
+    for row in rows:
+        try:
+            t, lat, lon, acc = (float(row[k]) for k in ("ts", "lat", "lon", "accuracy"))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            break
+        if not (math.isfinite(t) and -90 <= lat <= 90 and -180 <= lon <= 180 and 0 < acc <= 150):
+            break
+        if points:
+            start, y, x, a = points[0]
+            if start - t > 900 or points[-1][0] - t > 360:
+                break
+            if haversine(y, x, lat, lon) > min(35, max(8, min(a, acc) * .85)):
+                break
+            if points[-1][0] - t < 20:
+                continue  # same burst
+        points.append((t, lat, lon, acc))
+        if len(points) == 10:
+            break
+    n = len(points)
+    if n < 3 or points[0][0] - points[-1][0] < 60:
+        return None
+    # Reject directional movement, even within the last accuracy circle.
+    path = sum(haversine(*p[1:3], *q[1:3]) for p, q in zip(points, points[1:]))
+    drift = haversine(*points[0][1:3], *points[-1][1:3])
+    if drift > 8 and drift > path * .75:
+        return None
+    weights = [1 / max(8, a)**2 for _, _, _, a in points]
+    total = sum(weights)
+    lat = sum(w*p[1] for w, p in zip(weights, points)) / total
+    anchor = points[0][2]
+    lon = (anchor + sum(w*((p[2]-anchor+180)%360-180)
+                        for w, p in zip(weights, points)) / total + 180) % 360 - 180
+    spread = max(haversine(lat, lon, p[1], p[2]) for p in points)
+    # Heuristic, not a confidence interval. Cap gains for correlated reports.
+    radius = math.ceil(max(8, spread, min(p[3] for p in points)*.65,
+                           math.sqrt(n / total) / math.sqrt(min(n, 4))))
+    if radius >= points[0][3]:
+        return None
+    return dict(rows[0], lat=lat, lon=lon, accuracy=radius, sample_count=n)
 
 
 def fmt_dist(m: float) -> str:
@@ -546,9 +590,12 @@ class Store:
             agg = self.db.execute("SELECT COUNT(*), MIN(ts) FROM reports WHERE device_id=?",
                                   (d["id"],)).fetchone()
             d["total"], d["first_ts"] = agg[0], agg[1]
-            last = self.db.execute("SELECT * FROM reports WHERE device_id=? ORDER BY ts DESC LIMIT 1",
-                                   (d["id"],)).fetchone()
-            d["last"] = dict(last) if last else None
+            recent = [dict(p) for p in self.db.execute(
+                "SELECT * FROM reports WHERE device_id=? ORDER BY ts DESC, id DESC LIMIT 32",
+                (d["id"],))]
+            d["last"] = recent[0] if recent else None
+            if d.get("category") == "item":
+                d["estimate"] = location_estimate(recent)
             bat = self.db.execute("SELECT battery FROM reports WHERE device_id=? AND battery IS NOT NULL "
                                   "ORDER BY ts DESC LIMIT 1", (d["id"],)).fetchone()
             d["battery"] = bat[0] if bat else None
@@ -8562,6 +8609,7 @@ def build_app(st: State) -> web.Application:
         if not t or st.args.demo:
             return jerr(404, "Keine Schlüssel")
         return web.json_response(t.accessory.to_json(), headers={
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'attachment; filename="{safe_name(t.id)}.json"'})
 
     async def all_reports(req: web.Request) -> web.Response:

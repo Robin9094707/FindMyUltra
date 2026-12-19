@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.13.0"
-    CURRENT_PROJECT_VERSION: "23"
+    MARKETING_VERSION: "1.14.0"
+    CURRENT_PROJECT_VERSION: "24"
     DEVELOPMENT_TEAM: ""
 packages:
   # Google Find Hub direkt auf dem iPhone (Spot-Engine, aus RJ TrackerApp übernommen).
@@ -114,6 +114,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
+        NSFaceIDUsageDescription: Bestätige den Export deiner privaten Zubehörschlüssel.
         NSLocalNetworkUsageDescription: FindMy Ultra verbindet sich mit deinem Server im lokalen Netzwerk.
         NSLocationWhenInUseUsageDescription: Zeigt deinen eigenen Standort auf der Karte neben deinen Objekten.
         NSLocationAlwaysAndWhenInUseUsageDescription: Optional für Google Find Hub – verschlüsselte Sichtungsmeldungen deiner eigenen Google-Tracker.

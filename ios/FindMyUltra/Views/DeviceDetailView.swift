@@ -19,6 +19,8 @@ struct DeviceDetailView: View {
 
     private var device: Device? { model.device(deviceID) }
 
+    private var current: Report? { device.flatMap { model.position($0) } }
+
     var body: some View {
         Group {
             if let d = device {
@@ -35,8 +37,12 @@ struct DeviceDetailView: View {
                 if model.historyVisible { model.fitTrack() }
             }
         }
-        .task(id: device?.last?.id) {
-            if let r = device?.last { address = await model.address(for: r) }
+        .task(id: current) {
+            address = nil
+            if let r = current {
+                let value = await model.address(for: r)
+                if !Task.isCancelled { address = value }
+            }
         }
         .task(id: model.cursorReport?.id) {
             cursorAddress = nil
@@ -91,6 +97,24 @@ struct DeviceDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header(d)
+                if let count = d.estimate?.sampleCount, !model.historyVisible {
+                    Picker("Standort", selection: Binding(
+                        get: { model.rawLocations.contains(d.id) },
+                        set: { raw in
+                            if raw { model.rawLocations.insert(d.id) }
+                            else { model.rawLocations.remove(d.id) }
+                            if let r = model.position(d) {
+                                model.show(center: r.coordinate, meters: max(180, Double(r.accuracy ?? 30) * 6))
+                            }
+                        })) {
+                        Text("Schätzung · \(count) Meldungen").tag(false)
+                        Text("Rohstandort").tag(true)
+                    }.pickerStyle(.segmented)
+                    if let r = model.position(d) {
+                        Text(String(format: "%.6f, %.6f", r.lat, r.lon))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
                 if d.lost.enabled { lostBanner(d) }
                 actions(d)
                 if model.historyVisible {
@@ -104,6 +128,7 @@ struct DeviceDetailView: View {
                         .transition(.opacity)
                 }
                 infoCard(d)
+                if d.net == .apple { AccessoryExport(device: d) }
                 if model.historyVisible { pointList(d) }
                 Button(role: .destructive) { confirmDelete = true } label: {
                     Label("Objekt entfernen", systemImage: "trash").frame(maxWidth: .infinity)
@@ -124,7 +149,7 @@ struct DeviceDetailView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(d.name).font(.title.bold()).lineLimit(2)
                 if d.net != .apple { NetworkTag(network: d.net) }
-                if let r = d.last {
+                if let r = model.position(d) {
                     Text(address ?? String(format: "%.5f, %.5f", r.lat, r.lon))
                         .font(.body).foregroundStyle(.secondary).lineLimit(1)
                     HStack(spacing: 6) {
@@ -208,12 +233,12 @@ struct DeviceDetailView: View {
             .disabled(model.isRefreshing)
             Button {
                 Haptics.light()
-                if let r = d.last, let u = appleMapsURL(r, name: d.name, directions: true) { openURL(u) }
+                if let r = model.position(d), let u = appleMapsURL(r, name: d.name, directions: true) { openURL(u) }
             } label: {
-                ActionTile(title: "Route", subtitle: d.last.flatMap { model.distanceFromUser($0) } ?? "Apple Karten",
+                ActionTile(title: "Route", subtitle: model.position(d).flatMap { model.distanceFromUser($0) } ?? "Apple Karten",
                            icon: "arrow.triangle.turn.up.right.diamond.fill", color: .blue)
             }
-            .disabled(d.last == nil)
+            .disabled(model.position(d) == nil)
             Button { Haptics.light(); sheet = .lost } label: {
                 ActionTile(title: "Verloren", subtitle: d.lost.enabled ? "Aktiviert" : "Aus",
                            icon: "exclamationmark.triangle.fill", color: .red, active: d.lost.enabled)

@@ -177,7 +177,7 @@ struct DeviceRow: View {
                     let n = model.newCount(device.id)
                     if n > 0 { tag("+\(n) NEU", .purple) }
                 }
-                if let r = device.last {
+                if let r = model.position(device) {
                     HStack(spacing: 0) {
                         Text(address ?? "Standort wird ermittelt …")
                             .foregroundStyle(.secondary)
@@ -192,7 +192,7 @@ struct DeviceRow: View {
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 4) {
-                if let r = device.last, let dist = model.distanceFromUser(r) {
+                if let r = model.position(device), let dist = model.distanceFromUser(r) {
                     Text(dist).font(.subheadline).foregroundStyle(.secondary)
                 }
                 if device.battery != nil { BatteryView(level: device.battery).font(.footnote) }
@@ -200,8 +200,8 @@ struct DeviceRow: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
-        .task(id: device.last?.id) {
-            if let r = device.last { address = await model.address(for: r) }
+        .task(id: model.position(device)) {
+            if let r = model.position(device) { address = await model.address(for: r) }
         }
     }
 

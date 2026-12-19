@@ -25,7 +25,7 @@ struct MapScreen: View {
     @State private var showStyleMenu = false
 
     private var pins: [Pin] {
-        model.mapItems.compactMap { d in d.last.map { Pin(device: d, report: $0) } }
+        model.mapItems.compactMap { d in model.position(d).map { Pin(device: d, report: $0) } }
     }
 
     private var focused: Device? { model.focusedID.flatMap { model.device($0) } }
@@ -266,7 +266,7 @@ struct MapScreen: View {
                 Button {
                     Haptics.light()
                     if model.historyVisible, !model.track.isEmpty { model.fitTrack() }
-                    else if let id = model.focusedID, let r = model.device(id)?.last { model.show(center: r.coordinate, meters: 900) }
+                    else if let id = model.focusedID, let r = model.device(id).flatMap({ model.position($0) }) { model.show(center: r.coordinate, meters: 900) }
                     else if let id = model.focusedAppleID, let b = model.appleDevice(id)?.best { model.show(center: b.coordinate, meters: 900) }
                     else { model.fitAll() }
                 } label: {

@@ -87,6 +87,7 @@ final class APIClient: NSObject, URLSessionDelegate, @unchecked Sendable {
              contentType: String = "application/json", timeout: TimeInterval = 60) async throws -> Data {
         var req = URLRequest(url: try url(path, query: query))
         req.httpMethod = method
+        if path.hasSuffix("/keys") { req.cachePolicy = .reloadIgnoringLocalCacheData }
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
